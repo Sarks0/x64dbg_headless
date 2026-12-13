@@ -1,0 +1,224 @@
+# x64dbg headless engine
+
+Design for a batch analysis front end on the existing debugger core: file in, analysis out, no GUI, and no target execution in the primary mode. The reusable store is the existing program database. A script can post-process that store. A Linux host comes later, by building the Windows headless binary under Wine first.
+
+```text
+x64dbg-headless analyze --file sample.exe --script post.x64dbg --out report.json
+```
+
+The primary mode maps the binary into a synthetic address space and never creates a process. Output is deterministic, and the run does not need a sandbox that allows process creation. When the loader's work is required (applied relocations at the real base, a resolved import address table), a second mode creates the process suspended and stops at the system breakpoint, before user code runs. Unpacking is a third problem and is outside this design: a packer has not executed at the system breakpoint, so a thin raw section is still packed in both modes.
+
+Shipped analysis is the existing pass set, not a new decompiler. That set is linear analysis, control-flow analysis (block starts, blocks, functions, function ranges, and the optional exception directory), recursive analysis, advanced analysis, `analyse_nukem`, and xref analysis. Workflow parity means running those passes on a static module. Decompiler-quality pseudocode is an optional plugin that consumes the export, and this design does not name an engine for it.
+
+`src/headless` is already the driver. `headless.exe` loads the core, implements the GUI bridge (including the disassembly selection in `guistate`), and reads commands from stdin. The batch CLI is a mode of that process: parse arguments, issue the same commands, write JSON, and exit with a status code. It is not a second program that loads the core on its own.
+
+## Two memory providers
+
+Analysis runs in `src/dbg`. A different `MemoryProvider` already exists for the Qt front end.
+
+`src/cross/widgets/Bridge.h` defines `MemoryProvider` (`read`, `getRange`, `isCodePtr`, `isValidPtr`, `modBaseFromAddr`) and `DbgSetMemoryProvider`. The minidump viewer, the hex viewer, and `DbgAdapter` (ElfBug) install that provider so the Qt disassembly widgets can read bytes. `src/dbg`'s `MemRead` never calls it. Renaming one interface to match the other does not connect `cfanal` to ElfBug.
+
+`PeFileParser` in `src/cross/minidump/FileParser.cpp` is the sketch to lift into the static provider: it maps sections at the preferred `image_base`, applies section alignment, derives page protection from section characteristics, and zero-fills past raw size. It rejects 32-bit images, refuses a read that crosses sections, applies no relocations, and does not fill import metadata. Static analysis of an x64 PE starts from that mapping. 32-bit support is a follow-up.
+
+ElfBug (`src/cross/ElfBug`, reached from `src/cross/debugger/core/DbgAdapter.h`) is a ptrace debugger with launch, attach, breakpoints, stepping, signals, a memory map, and an ELF image. It does not run `src/dbg` analysis. It stays the live Linux debugger behind the Qt provider. The headless engine does not route static analysis through it.
+
+## Session seam
+
+A static run has to look like a paused debug session to the passes that already exist. Three gates fail closed today, and all three have to be satisfied before `cfanal` does any work.
+
+`dbgisdebugging()` in `src/dbg/debugger.cpp` is `bIsDebugging && fdProcessInfo->hProcess`. `_dbg_isdebugging()` forwards to it, and that is what `DbgIsDebugging()` means inside the core. `MemRead` returns false when `DbgIsDebugging()` is false. Commands such as `analyse`, `cfanal`, and `analxrefs` are registered debug-only, so the command dispatcher drops them in the same case. Static mode sets that flag without a process handle. Register-dependent commands (`step*`, breakpoints, tracing) stay registered and return a clear error while the provider reports static mode, instead of touching a process.
+
+`ControlFlowAnalysis` returns immediately when `ModInfoFromAddr` is null, and the exception-directory path reads `modInfo->runtimeFunctions`. `MODINFO::load` in `src/dbg/module.cpp` already maps the file from disk, then `GetModuleInfo` fills imports, exports, sections, and the exception directory. Static mode needs a file-backed `ModLoad` that reaches that parse without a debug-event file handle and without the `VirtualQueryEx` fallback. The global module list has to contain the result. A `modules()` method on the provider is not enough: the passes call `ModInfoFromAddr`.
+
+`MemRead` walks pages and calls `MemoryReadSafePage` on `fdProcessInfo->hProcess`. `MemFindBaseAddr` and the other page queries use `VirtualQueryEx` on the same handle. The provider replaces those process calls. Its query result is a `MEMORY_BASIC_INFORMATION` (base, region size, state, protect, type), which is the shape `MemFindBaseAddr` and `MEMINFO` callers already consume. Reads must succeed across page and section boundaries inside the mapped image. `PeFileParser::read` does not, so the lifted mapper has to.
+
+```cpp
+enum class ProviderMode
+{
+    Process,
+    Static
+};
+
+// Installed under MemRead, MemWrite, and the VirtualQuery-shaped page queries
+// in src/dbg. This is not MemoryProvider in src/cross/widgets/Bridge.h.
+class IMemoryProvider
+{
+public:
+    virtual ~IMemoryProvider() = default;
+    virtual bool read(duint addr, void* buf, duint size, duint* bytesRead) = 0;
+    virtual bool write(duint addr, const void* buf, duint size, duint* bytesWritten) = 0;
+    virtual bool query(duint addr, MEMORY_BASIC_INFORMATION* info) = 0;
+    virtual ProviderMode mode() const = 0;
+};
+```
+
+`ProcessMemoryProvider` is a wrapper around the current process-backed implementation. Live debugging stays byte-identical; that wrapper can be proposed upstream on its own. `FileMemoryProvider` is backed by the static image. Writes land in that image only (copy-on-write), never in the file on disk. The page cache in front of `MemRead` stays in place so cached and uncached reads keep their current split.
+
+Imports stay in `MODINFO`. `GetModuleInfo` already builds `imports` and indexes them by IAT RVA (`importsByRva`). Thunk slots keep the bytes stored in the file. Callers that want the imported symbol use the import table. Synthesized placeholder bytes at those slots would disagree with that table and with a disassembly of the IAT page.
+
+Relocations are applied inside the static image only when the map base differs from the preferred image base. A delta of zero is a no-op, so a test that maps at the preferred base does not exercise the reloc pass. The reloc pass is tested with `--base` set to something other than the preferred base. TLS callbacks and the entry point are recorded as metadata on the module. They are not executed. PDB loading stays on the existing dbghelp path (`MODINFO::loadSymbols`) and therefore stays on Windows. The Linux host does not promise symbols from that path.
+
+## Analysis commands
+
+The passes already take `(base, size)`. The commands that feed them do not: `cbInstrAnalyse`, `cbInstrCfanalyse`, `cbInstrAnalxrefs`, and the other selection-based commands call `GuiSelectionGet(GUI_DISASSEMBLY)` and then `MemFindBaseAddr`. `analrecur` already takes an address. Headless stores the selection in `guistate`, so a batch driver can set it today, and a command that ignores its arguments will still analyse the wrong range.
+
+Each selection-based analysis command gains an explicit range. With no range argument, the GUI selection remains the default. x64dbg command arguments are comma-separated.
+
+```text
+analyse [module | start, size]
+cfanal [module | start, size], [exception]
+exanal [module | start, size]
+anal_nukem [module | start, size]
+analadv [module | start, size]
+analxrefs [module | start, size]
+```
+
+`cfanal`'s extra argument is already a boolean: `argc > 1` turns on the exception directory, and the command does not parse the text. A range must not be read as that flag. The optional second argument stays the exception-directory switch (`exception` or any existing truthy token). `GuiUpdateAllViews()` stays where it is; headless already stubs the bridge.
+
+`cbInstrAnalyse` returns true when the selection is empty and the pass analyses nothing. A range that is missing, empty, or not readable returns false, so the batch driver can map that failure onto an exit code.
+
+## Modes
+
+`--mode` is `static`, `suspended`, or `auto`.
+
+`static` creates no process. The image is mapped at the preferred base unless `--base` overrides it. Relocations are applied only for a non-zero delta. Imports, exports, the exception directory, and sections come from `GetModuleInfo` on that image. Page protection comes from section characteristics.
+
+`suspended` is today's debug loop, stopped at the system breakpoint. The loader has applied relocations and filled the IAT. User code and TLS callbacks have not run. This mode is the oracle for import symbols and for relocations at a real base. It is Windows-only, because it uses the Win32 debug API. It does not unpack.
+
+Unpacking (run to the original entry point, let a packer stub decrypt a section) is out of scope. Both modes report `packed_hint: true` when a section's raw size is far below its virtual size. That hint does not change the mode, and the report does not describe the image as unpacked.
+
+`auto` chooses `static` or `suspended` and nothing else. It prefers `static`. It uses `suspended` only when a Win32 debug API is available and the static mapper cannot finish module metadata it knows how to detect (an import directory or relocation directory it cannot parse into `MODINFO`). A packed hint is not one of those conditions. If neither mode can parse the file, the process exits with code 3.
+
+## Golden tests
+
+Compare a non-packed x64 binary analysed in `suspended` mode at M0 with the same binary analysed in `static` mode later. Normalize every address to an RVA (`va - module.base`) before comparing. Absolute VAs diverge under ASLR even when the two runs agree.
+
+Compare:
+
+- function start and end, as RVAs
+- basic-block start and end, as RVAs
+- code-to-code edges, as RVA pairs
+- import edges, keyed by DLL and symbol name
+
+Do not compare resolved IAT pointer values. Static thunk slots still hold the file's original contents; suspended slots hold loader-written addresses. A match on import edges means the same DLL and symbol, not the same target pointer.
+
+Run one extra static case with `--base` different from the preferred image base, and check that relocated absolute references match the suspended image rebasing to that same base. Mapping only at the preferred base leaves the reloc pass untested.
+
+## Program database
+
+Annotations already persist. `DbSave` writes labels, comments, bookmarks, functions, arguments, loops, xrefs, and the encode map into the `.dd` JSON. Function records go through `FunctionCacheSave`. The file name comes from the debuggee's file name. Each record's module key is `ModHashFromName` (a hash of the module name). Addresses in the file are RVAs: `PrepareValue` stores `addr - base`, and `AdjustValue` adds the loaded base back.
+
+Content identity is separate. `ModHashFromFile` is a murmurhash of the mapped file bytes, stored as `hashAlgorithm` / `hash`, and `DbCheckHash` warns when it disagrees. It is not the lookup key.
+
+Keep that layout. A sha256 of the file bytes is an additional field next to the murmurhash (`hashAlgorithm` stays `murmurhash` so existing databases still load; `sha256` is a sibling string). Do not key the file, or the records, by sha256 or by base. A GUI session that loads the same module name already merges this database; a new primary key would miss that path.
+
+Basic blocks are not in the database. `ControlFlowAnalysis` keeps them in `mBlocks` (`start`, `end`, `left`, `right`, `function`) and `SetMarkers` persists function ranges only. Exporting a CFG reads those blocks at the end of `cfanal` (or persists them in a later schema of the `.dd`). Schema v1 of the JSON export does not wait on a database change for blocks.
+
+## JSON export
+
+Schema name: `x64dbg-headless/1`. One file per module. Addresses are hex strings in the `module.base` address space. Consumers subtract `module.base` to get the RVAs the golden tests compare. `mode` is `static` or `suspended`.
+
+`functions` are the ranges `FunctionAdd` stored. `blocks` and `edges` come from `mBlocks`: `left` and `right` are the two successor starts (zero means none). `xrefs` of `target_kind: import` carry `dll` and `symbol` and do not claim the IAT slot holds a resolved pointer. `source` names the pass that produced the record (`cfanal`, `analxrefs`, `refstr`, and so on).
+
+```json
+{
+  "schema": "x64dbg-headless/1",
+  "module": {
+    "path": "C:\\samples\\hello.exe",
+    "sha256": "...",
+    "murmurhash": "0x...",
+    "base": "0x140000000",
+    "entry": "0x140001000",
+    "mode": "static",
+    "packed_hint": false
+  },
+  "sections": [
+    { "name": ".text", "va": "0x140001000", "size": "0x24000", "raw_size": "0x24000", "flags": "rx" }
+  ],
+  "imports": [
+    { "dll": "kernel32.dll", "name": "CreateFileW", "iat_rva": "0x8000", "iat_va": "0x140008000" }
+  ],
+  "exports": [
+    { "name": "Hello", "rva": "0x10a0", "va": "0x1400010a0" }
+  ],
+  "functions": [
+    { "start": "0x1400010a0", "end": "0x1400012f0", "instructions": 132, "source": "cfanal" }
+  ],
+  "blocks": [
+    { "start": "0x1400010a0", "end": "0x1400010c8", "function": "0x1400010a0", "instructions": 12 }
+  ],
+  "edges": [
+    { "from": "0x1400010a0", "to": "0x1400010c9", "kind": "fallthrough" }
+  ],
+  "xrefs": [
+    { "from": "0x1400010c3", "to": "0x140008000", "type": "call", "target_kind": "import", "dll": "kernel32.dll", "symbol": "CreateFileW" }
+  ],
+  "strings": [
+    { "va": "0x140020048", "value": "hello", "encoding": "utf16", "refs": ["0x1400012a1"] }
+  ],
+  "annotations": { "labels": [], "comments": [] }
+}
+```
+
+`edges[].kind` is `left` or `right` when the exporter is copying `mBlocks` directly, or `fallthrough` / `branch` when it can tell those apart. v1 allows either, and a given file uses one convention throughout.
+
+## Batch driver
+
+Extend `src/headless`. Exit codes: 0 on success, 1 when analysis fails, 2 when the script fails, 3 when the requested mode cannot handle the input (including `auto` when both static and suspended fail, and `suspended` when there is no Win32 debug API).
+
+```text
+x64dbg-headless analyze --file <path> [--base 0x...] [--mode static|suspended|auto]
+                        [--script post.x64dbg] [--db <path>] [--out report.json]
+x64dbg-headless export  --db <path> --format json
+x64dbg-headless script  --db <path> --script <file>
+```
+
+`analyze` selects the provider, file-backs `ModLoad`, runs the analysis commands over the module, optionally runs the script, saves the `.dd` when `--db` is set, and writes schema v1 when `--out` is set. `export` reopens a `.dd` and writes JSON. Blocks and edges are present when the database has them or when export reruns `cfanal` on a mapped image; a `.dd` saved by today's GUI has function ranges and no blocks, and the exporter omits `blocks` and `edges` in that case rather than inventing them. `script` reopens the database, runs the script, and can export again.
+
+## Scripts and plugins
+
+The script engine runs in static mode for commands that only read memory, modules, and the database. `step*`, breakpoints, and tracing return an error that names static mode.
+
+A decompiler is not part of the core. Schema v1 already carries per-function ranges and the CFG, which is the input an external decompiler needs. Plugins already receive the database through `CB_SAVEDB` (`PLUG_CB_LOADSAVEDB` in `src/dbg/database.cpp`). A decompiler plugin consumes that callback or the JSON file. No decompiler is on the critical path; RetDec and Snowman are both optional later choices, not a dependency of this design.
+
+## Linux host
+
+Static mode removes the debug loop. It does not remove the Win32 surface of `src/dbg` (`ntdll`, TitanEngine, dbghelp, `VirtualQueryEx`, and MSVC-only helpers). A native Linux build of `x64dbg-headless` is a port of the module, database, analysis, and command-loop slice, and it is scheduled after the Windows engine exists.
+
+Until that port, build the Windows headless binary from Linux with the MSVC-under-Wine flow in `docs/COMPILE-linux.md`. `suspended` mode stays a Windows run even then, because it needs the debug API. `static` mode is the one that can later move, once the slice it uses is portable.
+
+The Qt `MemoryProvider` and ElfBug keep their current roles. A native port should share ELF parsing with ElfBug when it grows an ELF mapper. It should not retarget `cfanal` through `DbgSetMemoryProvider`.
+
+## Roadmap
+
+M0. The fork builds and `headless.exe` runs. Inventory `DbgIsDebugging`, `fdProcessInfo`, `ModInfoFromAddr`, `VirtualQueryEx`, and `GuiSelectionGet`. Capture one non-packed x64 binary at the system breakpoint as the RVA oracle: functions, code-to-code xrefs, imports by DLL and symbol.
+
+M1. Analysis commands take a module or a `start, size` range. The GUI selection remains the default. `cfanal` keeps its exception-directory switch. An empty or unreadable range returns false. This patch can go upstream.
+
+M2. `ProcessMemoryProvider` behind `MemRead` and the page query, plus file-backed `ModLoad` that fills `MODINFO` without `hProcess`, plus a debugging flag that does not require a process handle. Live behavior matches the M0 oracle. The refactor can go upstream; the static provider stays in the fork. After this step, a static `cfanal` smoke test is the check that the session seam holds, not a bare memory read.
+
+M3. `FileMemoryProvider`: the `PeFileParser` section map, cross-page reads, relocations when the base is not preferred, page flags, and `GetModuleInfo` so `cfanal` sees the exception directory. x64 only. Hello-world functions and code-to-code xrefs match the oracle on RVAs. Import edges match by symbol.
+
+M4. `analyze` / `export` / `script` on the existing headless process, schema v1 including blocks and edges, and the exit codes above. `--mode auto` chooses static or suspended and records `packed_hint` without treating it as an unpack.
+
+M5. `dbsave` from the headless run and `dbload` in the GUI, on the existing name-keyed `.dd`. Add the `sha256` field beside the murmurhash. Leave the lookup key alone.
+
+M6. Scripts that only read memory, modules, and the database run in static mode. `step*`, breakpoints, and tracing return a clear error in that mode.
+
+M7. Document and flag `suspended` as the loader image it already is. Packed binaries stay a known limit in both modes.
+
+M8. Wine-hosted build of the Windows static headless binary, using `docs/COMPILE-linux.md`. A native Linux port of the analysis slice waits on that binary and is coordinated with ElfBug. The Qt provider is left as the GUI and ElfBug adapter.
+
+M9. An optional decompiler plugin behind the JSON export and `CB_SAVEDB`. No decompiler is named in the critical path.
+
+M1 and M2 are the patches to propose upstream, so later rebases of the fork stay small. The static mapper, the schema, and the batch subcommands are fork surface.
+
+## Risks
+
+Hidden process assumptions show up as `ModInfoFromAddr == nullptr` and `dbgisdebugging()` false, as well as a bad `hProcess` inside `MemRead`. The static `cfanal` smoke test after M2 is what flushes them.
+
+Packed images stay packed in static and suspended mode. The report says so via `packed_hint` whenever raw size is far below virtual size.
+
+Upstream work in `src/cross` moves the Qt provider and ElfBug. That collides with a native port, not with M1 and M2 in `src/dbg`. Rebase those `src/dbg` patches against `development`. A future live backend (the LLDB-remote engine proposal, issue 3997) would sit behind `ProcessMemoryProvider` and would leave the static provider in place.
+
+The `.dd` format already holds the analysis results this design needs, except basic blocks. Extend it with the `sha256` field. Wrap it only if a later result genuinely does not fit `DbSave`.
