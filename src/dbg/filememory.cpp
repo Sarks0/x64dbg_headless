@@ -279,6 +279,31 @@ namespace
             mSections.push_back(mapped);
         }
 
+        // Match the loader's page map. VirtualSize stops early; the committed
+        // page continues to the next section, and cfanal's range is that page.
+        // Bytes past VirtualSize stay zero. The copied raw bytes do not grow.
+        for(auto & mapped : mSections)
+        {
+            if(mapped.header || mapped.addr < mBase)
+                continue;
+            uint64_t start = mapped.addr - mBase;
+            uint64_t padded = (mapped.size + 0x1000 - 1) & ~(uint64_t)0xFFF;
+            uint64_t limit = sizeOfImage;
+            for(const auto & other : mSections)
+            {
+                if(other.header || other.addr <= mapped.addr)
+                    continue;
+                uint64_t otherStart = other.addr - mBase;
+                if(otherStart < limit)
+                    limit = otherStart;
+            }
+            if(start >= limit)
+                continue;
+            if(padded > limit - start)
+                padded = limit - start;
+            mapped.size = (duint)padded;
+        }
+
         int64_t delta = (int64_t)mBase - (int64_t)preferred;
         if(!applyRelocations(delta, error))
         {

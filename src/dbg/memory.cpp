@@ -127,7 +127,10 @@ static std::vector<MEMPAGE> QueryMemPages()
             auto bReserved = mbi.State == MEM_RESERVE; //check if the current page is reserved.
             auto bPrevReserved = pages.size() ? pages.back().mbi.State == MEM_RESERVE : false; //back if the previous page was reserved (meaning this one won't be so it has to be added to the map)
             // Only list allocation bases, unless if forced to list all
-            if(bListAllPages || bReserved || bPrevReserved || allocationBase != duint(mbi.AllocationBase))
+            // A static image already returns one region per section. Merging
+            // adjacent commits would glue an executable page to the next
+            // section and cfanal would decode that section as code.
+            if(bListAllPages || bReserved || bPrevReserved || allocationBase != duint(mbi.AllocationBase) || MemHasStaticProvider())
             {
                 // Set the new allocation base page
                 allocationBase = duint(mbi.AllocationBase);

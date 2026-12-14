@@ -220,4 +220,25 @@ x64dbg_add_test(
 
 x64dbg_add_membp_test()
 
+# Optional. Loaded only when the DLL is placed in the headless plugins directory.
+# It is not part of analyze's critical path.
+add_library(decompiler_slot SHARED "${CMAKE_CURRENT_LIST_DIR}/decompiler_slot/plugin.cpp")
+target_include_directories(decompiler_slot PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/dbg"
+    "${PROJECT_SOURCE_DIR}/src/bridge"
+)
+target_link_libraries(decompiler_slot PRIVATE bridge dbg)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_link_libraries(decompiler_slot PRIVATE "${PROJECT_SOURCE_DIR}/src/dbg/jansson/jansson_x64.lib")
+else()
+    target_link_libraries(decompiler_slot PRIVATE "${PROJECT_SOURCE_DIR}/src/dbg/jansson/jansson_x86.lib")
+endif()
+x64dbg_apply_test_defaults(decompiler_slot)
+set_target_properties(decompiler_slot PROPERTIES
+    PREFIX ""
+    SUFFIX "${X64DBG_TEST_PLUGIN_SUFFIX}"
+    OUTPUT_NAME "decompiler_slot"
+)
+x64dbg_set_output_dir(decompiler_slot "${X64DBG_TEST_OUTPUT_DIR}")
+
 # random_dll intentionally remains excluded while its scaffold stays disabled.
