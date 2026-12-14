@@ -33,7 +33,7 @@ private:
             : start(start),
               end(end),
               left(std::min(left, right)),
-              right(std::min(left, right)),
+              right(std::max(left, right)),
               function(0)
         {
         }

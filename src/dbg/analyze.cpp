@@ -5,6 +5,7 @@
 #include "console.h"
 #include "database.h"
 #include "debugger.h"
+#include "filehelper.h"
 #include "filememory.h"
 #include "module.h"
 #include "stringutils.h"
@@ -204,8 +205,37 @@ int RunAnalyzeCommand(int argc, const char* const* argv)
 
     if(!options.script.empty())
     {
-        auto script = StringUtils::sprintf("scriptexec \"%s\"", escapeArg(options.script).c_str());
-        if(!cmddirectexec(script.c_str()))
+        // Run the file as debugger commands. The GUI script view is not available
+        // in this batch path, and post-processing scripts are straight command lists.
+        String text;
+        if(!FileHelper::ReadAllText(options.script, text))
+        {
+            printf("Could not read script %s\n", options.script.c_str());
+            return 2;
+        }
+        String line;
+        auto runLine = [&](String current) -> bool
+        {
+            current = StringUtils::Trim(current);
+            if(current.empty() || current.rfind("//", 0) == 0)
+                return true;
+            return cmddirectexec(current.c_str());
+        };
+        for(char ch : text)
+        {
+            if(ch == '\n' || ch == '\r')
+            {
+                if(!runLine(line))
+                {
+                    puts("Script failed.");
+                    return 2;
+                }
+                line.clear();
+            }
+            else
+                line.push_back(ch);
+        }
+        if(!line.empty() && !runLine(line))
         {
             puts("Script failed.");
             return 2;

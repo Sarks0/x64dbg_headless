@@ -568,9 +568,11 @@ void MemUpdateMap()
     // First gather all possible pages in the memory range
     std::vector<MEMPAGE> pageVector = QueryMemPages();
 
-    // Process file sections
+    // Process file sections. A static provider already returns one region per
+    // section, so splitting those pages again reports a mismatch.
     std::vector<String> errors;
-    ProcessFileSections(pageVector, errors);
+    if(!MemHasStaticProvider())
+        ProcessFileSections(pageVector, errors);
 
     // Get a list of threads for information about Kernel/PEB/TEB/Stack ranges.
     // A static image has no process, PEB, or threads.

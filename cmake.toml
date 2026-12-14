@@ -93,6 +93,7 @@ private-link-libraries = [
     "Ws2_32",
     "Wininet",
     "Iphlpapi",
+    "bcrypt",
 ]
 x86.private-link-libraries = [
     "src/dbg/dbghelp/dbghelp_x86.lib",

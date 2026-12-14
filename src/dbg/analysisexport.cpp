@@ -104,11 +104,19 @@ bool AnalysisExportWrite(const char* path, const char* mode)
     json_object_set_new(root, "module", module);
     json_object_set_new(root, "sections", sections);
 
+    struct ImportName
+    {
+        duint rva;
+        String dll;
+        String name;
+    };
+    std::vector<ImportName> importNames;
     JSON imports = json_array();
     for(const auto & entry : info->imports)
     {
         JSON item = json_object();
         const char* dll = entry.moduleIndex < info->importModules.size() ? info->importModules[entry.moduleIndex].c_str() : "";
+        importNames.push_back({ entry.iatRva, dll, entry.name });
         json_object_set_new(item, "dll", json_string(dll));
         json_object_set_new(item, "name", json_string(entry.name.c_str()));
         json_object_set_new(item, "iat_rva", json_string(hexAddr(entry.iatRva).c_str()));
@@ -180,8 +188,6 @@ bool AnalysisExportWrite(const char* path, const char* mode)
     JSON xrefs = json_array();
     std::vector<XrefEdgeView> xrefEdges;
     XrefEnumerate(xrefEdges);
-    SHARED_ACQUIRE(LockModules);
-    info = ModInfoFromAddr(moduleBase);
     for(const auto & edge : xrefEdges)
     {
         if(edge.from < moduleBase || edge.from >= moduleEnd)
@@ -190,14 +196,22 @@ bool AnalysisExportWrite(const char* path, const char* mode)
         json_object_set_new(item, "from", json_string(hexAddr(edge.from).c_str()));
         json_object_set_new(item, "to", json_string(hexAddr(edge.target).c_str()));
         json_object_set_new(item, "type", json_string(xrefTypeName(edge.type)));
-        if(info && edge.target >= moduleBase && edge.target < moduleEnd)
+        if(edge.target >= moduleBase && edge.target < moduleEnd)
         {
             duint rva = edge.target - moduleBase;
-            if(auto imported = info->findImport(rva))
+            const ImportName* imported = nullptr;
+            for(const auto & candidate : importNames)
+            {
+                if(candidate.rva == rva)
+                {
+                    imported = &candidate;
+                    break;
+                }
+            }
+            if(imported)
             {
                 json_object_set_new(item, "target_kind", json_string("import"));
-                const char* dll = imported->moduleIndex < info->importModules.size() ? info->importModules[imported->moduleIndex].c_str() : "";
-                json_object_set_new(item, "dll", json_string(dll));
+                json_object_set_new(item, "dll", json_string(imported->dll.c_str()));
                 json_object_set_new(item, "symbol", json_string(imported->name.c_str()));
             }
             else
@@ -205,7 +219,6 @@ bool AnalysisExportWrite(const char* path, const char* mode)
         }
         json_array_append_new(xrefs, item);
     }
-    SHARED_RELEASE();
     json_object_set_new(root, "xrefs", xrefs);
 
     auto wpath = StringUtils::Utf8ToUtf16(path);
