@@ -78,4 +78,12 @@ Checked here: `src/headless/tests/json_test.cpp` passes under GCC with AddressSa
 
 Checked here: `src/dbg/tests/runpolicy_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer; `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 in C++14 mode. Not checked: an MSVC build and `src/headless/tests/run_smoke.py` against a real `headless.exe`.
 
-Open points for D3/D4: `--dump-dir` and the `dynamic` object of the analysis report (D3); `--hide` (D4).
+Open point for D4: `--hide`.
+
+## D3 — implemented, not yet run on Windows
+
+`run` collects with `--dump-dir` (executable or PE-bearing regions outside images, the main module, and modules from outside the Windows directory), `--analysis-out` (schema `x64dbg-headless/1`, `mode: dynamic`, from the live image), and `--trace-api`/`--trace-api-file` (non-pausing breakpoints that record each call's arguments, with string and structure decoding; `@common` is a preset). Collection happens at a hook on `ntdll!NtTerminateProcess` and at the timeout. Details are in "What D3 implements" in `docs/developers/headless-engine.md`.
+
+Checked here: `src/dbg/tests/runcollect_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; `dynamiccollect.cpp`, `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 for both x64 and x86 in C++14 mode. Not checked: an MSVC build and `run_smoke.py` against a real `headless.exe`.
+
+Known limits: a crash is not a collection point; direct system calls bypass the exit hook and the traces; int3 breakpoints are visible to a sample that looks for them.

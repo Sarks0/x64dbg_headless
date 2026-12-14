@@ -622,6 +622,11 @@ namespace HeadlessBatch
     {
         return runScriptLines(script, error);
     }
+
+    bool RefreshAnalysis()
+    {
+        return refreshMappedAnalysis();
+    }
 }
 
 int RunAnalyzeCommand(int argc, const char* const* argv)

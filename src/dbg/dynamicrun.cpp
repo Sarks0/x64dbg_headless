@@ -7,6 +7,8 @@
 #include "console.h"
 #include "database.h"
 #include "debugger.h"
+#include "dynamiccollect.h"
+#include "filehelper.h"
 #include "jansson/jansson_x64dbg.h"
 #include "memory.h"
 #include "plugin_loader.h"
@@ -27,6 +29,11 @@ namespace
     const size_t MaxDebugString = 4096;
     const uint64_t DefaultTimeoutSeconds = 60;
     const uint64_t MaxTimeoutSeconds = 7ull * 24 * 60 * 60;
+    const uint64_t DefaultDumpLimitMiB = 512;
+    const uint64_t MaxDumpLimitMiB = 64 * 1024;
+    const uint64_t DumpItemLimitBytes = 256ull * 1024 * 1024;
+    const uint64_t DefaultTraceMaxHits = 1000;
+    const uint64_t MaxTraceMaxHits = 1000000;
     const DWORD MaxChildrenListed = 256;
 
     struct RunOptions
@@ -38,11 +45,19 @@ namespace
         String db;
         String out;
         uint64_t timeoutSeconds = DefaultTimeoutSeconds;
+        String dumpDir;
+        uint64_t dumpLimitMiB = DefaultDumpLimitMiB;
+        String analysisOut;
+        std::vector<RunCollect::ApiSpec> apis;
+        uint64_t traceMaxHits = DefaultTraceMaxHits;
     };
 
     const char* const Usage =
         "Usage: x64dbg-headless run --file <sample> [--args \"...\"] [--pre <script>] [--post <script>]\n"
-        "                          [--timeout <seconds>] [--db <path>] [--out report.json]";
+        "                          [--timeout <seconds>] [--db <path>] [--out report.json]\n"
+        "                          [--dump-dir <dir>] [--dump-limit <MiB>] [--analysis-out <file>]\n"
+        "                          [--trace-api <module!function,...|@common>] [--trace-api-file <file>]\n"
+        "                          [--trace-max-hits <n>]";
 
     JSON hexJson(duint value)
     {
@@ -51,7 +66,7 @@ namespace
         return json_string(buffer);
     }
 
-    bool parseSeconds(const String & text, uint64_t & out)
+    bool parseNumber(const String & text, uint64_t & out)
     {
         if(text.empty() || text.size() > 12)
             return false;
@@ -63,6 +78,25 @@ namespace
             value = value * 10 + uint64_t(ch - '0');
         }
         out = value;
+        return true;
+    }
+
+    bool readApiFile(const String & path, std::vector<RunCollect::ApiSpec> & apis, String & error)
+    {
+        std::vector<String> lines;
+        if(!FileHelper::ReadAllLines(path, lines))
+        {
+            error = "Could not read the API list: " + path;
+            return false;
+        }
+        for(const auto & line : lines)
+        {
+            String text = RunCollect::Trim(line);
+            if(text.empty() || text[0] == '#' || text[0] == ';')
+                continue;
+            if(!RunCollect::AddApiList(text, apis, error))
+                return false;
+        }
         return true;
     }
 
@@ -91,14 +125,50 @@ namespace
                 target = &options.db;
             else if(arg == "--out")
                 target = &options.out;
+            else if(arg == "--dump-dir")
+                target = &options.dumpDir;
+            else if(arg == "--analysis-out")
+                target = &options.analysisOut;
             else if(arg == "--timeout")
             {
                 String text;
-                if(!take(i, text) || !parseSeconds(text, options.timeoutSeconds) || options.timeoutSeconds == 0 || options.timeoutSeconds > MaxTimeoutSeconds)
+                if(!take(i, text) || !parseNumber(text, options.timeoutSeconds) || options.timeoutSeconds == 0 || options.timeoutSeconds > MaxTimeoutSeconds)
                 {
                     error = "--timeout requires whole seconds from 1 to 604800.";
                     return false;
                 }
+                continue;
+            }
+            else if(arg == "--dump-limit")
+            {
+                String text;
+                if(!take(i, text) || !parseNumber(text, options.dumpLimitMiB) || options.dumpLimitMiB == 0 || options.dumpLimitMiB > MaxDumpLimitMiB)
+                {
+                    error = "--dump-limit requires whole MiB from 1 to 65536.";
+                    return false;
+                }
+                continue;
+            }
+            else if(arg == "--trace-max-hits")
+            {
+                String text;
+                if(!take(i, text) || !parseNumber(text, options.traceMaxHits) || options.traceMaxHits == 0 || options.traceMaxHits > MaxTraceMaxHits)
+                {
+                    error = "--trace-max-hits requires a count from 1 to 1000000.";
+                    return false;
+                }
+                continue;
+            }
+            else if(arg == "--trace-api" || arg == "--trace-api-file")
+            {
+                String text;
+                if(!take(i, text))
+                {
+                    error = arg + " requires a value.";
+                    return false;
+                }
+                if(arg == "--trace-api" ? !RunCollect::AddApiList(text, options.apis, error) : !readApiFile(text, options.apis, error))
+                    return false;
                 continue;
             }
             else if(arg == "--help" || arg == "-h")
@@ -335,6 +405,10 @@ namespace
             if(!data->breakpoint)
                 break;
             const auto & bp = *data->breakpoint;
+            // The collector's own breakpoints (exit hook, API traces) are
+            // reported in "collection" and "api_trace" instead.
+            if(strncmp(bp.name, DynamicCollect::BreakpointPrefix, strlen(DynamicCollect::BreakpointPrefix)) == 0)
+                break;
             JSON item = newEvent("breakpoint");
             json_object_set_new(item, "type", json_string(breakpointType(bp.type)));
             json_object_set_new(item, "address", hexJson(bp.addr));
@@ -520,6 +594,50 @@ namespace
         }
     }
 
+    // Modules seen during the run, from the event log: the sample, then each
+    // load_dll with the time it was unloaded, if it was.
+    JSON modulesFromEvents(JSON events)
+    {
+        JSON modules = json_array();
+        size_t count = json_array_size(events);
+        for(size_t i = 0; i < count; i++)
+        {
+            JSON event = json_array_get(events, i);
+            const char* name = json_string_value(json_object_get(event, "event"));
+            if(!name)
+                continue;
+            if(strcmp(name, "create_process") == 0 || strcmp(name, "load_dll") == 0)
+            {
+                JSON module = json_object();
+                for(const char* key : { "name", "path", "base", "size" })
+                {
+                    if(JSON value = json_object_get(event, key))
+                        json_object_set(module, key, value);
+                }
+                json_object_set_new(module, "main", json_boolean(strcmp(name, "create_process") == 0));
+                if(JSON time = json_object_get(event, "t_ms"))
+                    json_object_set(module, "loaded_t_ms", time);
+                json_array_append_new(modules, module);
+            }
+            else if(strcmp(name, "unload_dll") == 0)
+            {
+                const char* base = json_string_value(json_object_get(event, "base"));
+                for(size_t j = json_array_size(modules); base && j > 0; j--)
+                {
+                    JSON module = json_array_get(modules, j - 1);
+                    const char* moduleBase = json_string_value(json_object_get(module, "base"));
+                    if(moduleBase && strcmp(moduleBase, base) == 0 && !json_object_get(module, "unloaded_t_ms"))
+                    {
+                        if(JSON time = json_object_get(event, "t_ms"))
+                            json_object_set(module, "unloaded_t_ms", time);
+                        break;
+                    }
+                }
+            }
+        }
+        return modules;
+    }
+
     JSON scriptJson(const String & path, const char* status)
     {
         JSON item = json_object();
@@ -538,6 +656,7 @@ namespace
 
         ~RunGuard()
         {
+            DynamicCollect::Stop();
             if(dbgisdebugging())
                 cmddirectexec("stop");
             job.close();
@@ -586,6 +705,18 @@ int RunDynamicCommand(int argc, const char* const* argv)
     }
 
     RunGuard guard;
+    DynamicCollect::Options collectOptions;
+    collectOptions.dumpDir = options.dumpDir;
+    collectOptions.dumpLimitBytes = options.dumpLimitMiB * 1024 * 1024;
+    collectOptions.dumpItemLimitBytes = DumpItemLimitBytes;
+    collectOptions.analysisOut = options.analysisOut;
+    collectOptions.apis = options.apis;
+    collectOptions.maxHitsPerApi = uint32_t(options.traceMaxHits);
+    if(!DynamicCollect::Prepare(collectOptions, error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
     // The session reads and writes only --db, or a temporary database that is
     // deleted afterwards. A database from an earlier run of a same-named
     // sample (with its breakpoints) is never loaded.
@@ -630,8 +761,11 @@ int RunDynamicCommand(int argc, const char* const* argv)
 
     if(!scriptFailed)
     {
+        // After the pre-script, so a breakpoint it set is never taken over.
+        DynamicCollect::Start(gStartTick);
         while(true)
         {
+            DynamicCollect::Poll();
             RunObservation observation;
             observation.debugging = dbgisdebugging();
             observation.running = observation.debugging && dbgisrunning();
@@ -642,6 +776,8 @@ int RunDynamicCommand(int argc, const char* const* argv)
                 break;
             if(action == RunAction::Continue)
             {
+                // Collects when this pause is the exit hook.
+                DynamicCollect::OnPaused();
                 // erun passes a pending first-chance exception to the sample's
                 // own handlers instead of swallowing it.
                 if(!cmddirectexec("erun"))
@@ -664,7 +800,12 @@ int RunDynamicCommand(int argc, const char* const* argv)
                 scriptFailed = true;
             }
         }
+        // After the post-script, which may have moved the sample on (to an
+        // unpacked entry point, for example).
+        if(policy.end() == RunEnd::Timeout && policy.paused() && dbgisdebugging() && !dbgisrunning())
+            DynamicCollect::CollectAtTimeout();
     }
+    DynamicCollect::Stop();
 
     // Record what is still running before the tree is killed.
     JSON children = guard.job.survivors(samplePid);
@@ -706,6 +847,8 @@ int RunDynamicCommand(int argc, const char* const* argv)
             json_object_set_new(root, "database", json_string(database.c_str()));
         json_object_set_new(root, "children_terminated", children);
         children = nullptr;
+        json_object_set_new(root, "modules", modulesFromEvents(events));
+        DynamicCollect::Report(root);
         json_object_set_new(root, "events", events);
         events = nullptr;
         json_object_set_new(root, "events_truncated", json_boolean(truncated));

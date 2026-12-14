@@ -116,7 +116,7 @@ Basic blocks are not in the database. `ControlFlowAnalysis` keeps them in `mBloc
 
 ## JSON export
 
-Schema name: `x64dbg-headless/1`. One file per module. Addresses are hex strings in the `module.base` address space. Consumers subtract `module.base` to get the RVAs the golden tests compare. `mode` is `static` or `suspended`.
+Schema name: `x64dbg-headless/1`. One file per module. Addresses are hex strings in the `module.base` address space. Consumers subtract `module.base` to get the RVAs the golden tests compare. `mode` is `static`, `suspended`, or `dynamic`: the live image of a sample paused by `run --analysis-out`, after its own code has run.
 
 `functions` are the ranges `FunctionAdd` stored. `blocks` and `edges` come from `mBlocks`: `left` and `right` are the two successor starts (zero means none). `xrefs` of `target_kind: import` carry `dll` and `symbol` and do not claim the IAT slot holds a resolved pointer. `source` names the pass that produced the record (`cfanal`, `analxrefs`, `refstr`, and so on).
 
@@ -254,7 +254,9 @@ Messages are JSON, one object per line. A transport carries lines: stdio first (
 ```text
 x64dbg-headless run --file <sample> [--args "..."] [--pre <script>] [--post <script>]
                     [--timeout <seconds>] [--hide] [--db <path>] [--out report.json]
-                    [--dump-dir <dir>]
+                    [--dump-dir <dir>] [--dump-limit <MiB>] [--analysis-out <file>]
+                    [--trace-api <module!function,...|@common>] [--trace-api-file <file>]
+                    [--trace-max-hits <n>]
 ```
 
 The sequence follows `analyzeHeadless`: launch at the system breakpoint, run the pre-script (breakpoints, conditional logging, debugger hiding), continue until the process exits or the timeout, pause, run the post-script (dumps, final reads), save the `.dd`, write the report, and terminate the process tree. The report is schema v1 plus a `dynamic` object: the event log, breakpoint hit counts, modules loaded at runtime, and the dump files written.
@@ -263,7 +265,7 @@ Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failu
 
 #### What D2 implements
 
-`--file`, `--args`, `--pre`, `--post`, `--timeout` (whole seconds, default 60, at most 604800), `--db` and `--out`. `--hide` belongs to D4 and `--dump-dir` to D3.
+`--file`, `--args`, `--pre`, `--post`, `--timeout` (whole seconds, default 60, at most 604800), `--db` and `--out`. `--hide` belongs to D4; the collection options are D3, below.
 
 - **Launch.** The sample starts suspended at the system breakpoint, as in `analyze --mode suspended`, with the command line from `--args`. A file that the loader would refuse for this build's architecture exits with 3 before anything is launched.
 - **Containment.** Before any of the sample's code runs, the process is placed in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so every process it starts is killed at the end, and also if `headless.exe` itself dies. If the job cannot be set up, the run fails closed with 3 instead of running uncontained. `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` stops children from raising error dialogs.
@@ -291,7 +293,54 @@ Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failu
 
 Events use the names and fields of the JSON protocol's events (`create_process`, `exit_process`, `create_thread`, `exit_thread`, `system_breakpoint`, `load_dll`, `unload_dll`, `debug_string`, `exception`, `breakpoint`), plus `t_ms`, milliseconds since launch. Addresses are lowercase hex strings.
 
-`src/headless/tests/run_smoke.py` checks a run to exit, a timeout, and a child process killed at the end, on Windows.
+| `modules` | Modules seen during the run, from the event log: `name`, `path`, `base`, `size`, `main`, `loaded_t_ms`, `unloaded_t_ms` |
+| `collection` | With `--dump-dir` or `--analysis-out`: see D3 below |
+| `api_trace` | With `--trace-api` or `--trace-api-file`: see D3 below |
+
+`src/headless/tests/run_smoke.py` checks, on Windows: a run to exit with dumps, a live analysis export and a traced call; a timeout with a dump; and a child process killed at the end.
+
+#### What D3 implements
+
+**Collection points.** With `--dump-dir` or `--analysis-out`, the run collects at two moments:
+
+- `exit`: a breakpoint on `ntdll!NtTerminateProcess` catches the sample ending itself (`ExitProcess`, `TerminateProcess(GetCurrentProcess())`, or a direct call). The first call with a NULL or current-process handle collects, while the address space is still intact, and the hook is removed. A call that terminates another process does not count. A sample that makes the system call itself, without going through ntdll, is not caught.
+- `timeout`: when the timeout paused a live process, after the post-script, so a post-script that runs the sample to an unpacked entry point is collected there.
+
+A sample that crashes is not collected.
+
+**Dumps** (`--dump-dir`, created if missing). Each collection writes:
+
+- every committed region outside image sections that is executable, or that starts with a PE header (`kind: region`): unpacked or injected code, and payloads waiting to be mapped;
+- the main module and every module loaded from outside the Windows directory (`kind: module`), as their in-memory image, not the file on disk.
+
+Files are named `<reason>_<kind>_<base>[_<module>].bin`. Unreadable pages are written as zeros and counted in `unreadable_bytes`. `--dump-limit` caps the total (default 512 MiB); one region or module is capped at 256 MiB. Anything over a cap is listed with `skipped: item_limit` or `total_limit` and no file.
+
+**Live analysis** (`--analysis-out`). At each collection point the run reruns `cfanal` and `analxrefs` over the main module in memory and writes schema `x64dbg-headless/1` with `mode: dynamic`. The last collection wins. This sees code that a packer restored into the main module; code in a separate private region is in the dumps instead.
+
+**API tracing** (`--trace-api`, `--trace-api-file`). Each entry is `module!function` (or `module:function`, or `module!#ordinal`), comma-separated or one per line in the file, where `#` starts a comment. `@common` adds a preset of ntdll process, thread, memory, file, registry and mutex calls, `GetProcAddress`, `IsDebuggerPresent`, and the Winsock, DNS, WinINet, WinHTTP and URLMon calls a downloader makes; the list is in `src/dbg/runcollect.h`. A bad entry exits with 3 before launch.
+
+Each API gets a software breakpoint with break condition `0`, so the core records the hit and resumes without pausing the sample. APIs in modules that are already loaded are set after the pre-script; the rest are set as their module loads. A breakpoint the user already set at the same address is left alone (`status: conflict`). After `--trace-max-hits` hits (default 1000) an API's breakpoint is disabled (`limit_reached: true`), which keeps a hot API from slowing the sample down.
+
+Each call records the time, thread, return address and the first four integer arguments (`rcx`, `rdx`, `r8`, `r9` on x64, the stack on x86). An argument that points at something recognisable gets a `text`: an `OBJECT_ATTRIBUTES` or `UNICODE_STRING` name, a UTF-16 or ANSI string, or an IPv4 `sockaddr`. The decoding is heuristic and never trusted for anything but display. Calls are capped at 50000 (`calls_truncated`).
+
+The breakpoints are int3 patches in the sample's own memory, so a sample that checks its code or the API prologues for `0xCC` can see them. Hiding is D4.
+
+`collection`:
+
+| Field | Meaning |
+|---|---|
+| `dump_dir`, `dump_bytes` | The directory and the bytes written |
+| `dumps` | `reason`, `kind`, `base`, `size`, then `file`, `sha256`, `unreadable_bytes` or `skipped`; regions add `type`, `protect`, `pe_header`; modules add `module`, `path`, `main` |
+| `exit_hook`, `collected_at_exit` | Whether the hook was set and whether it fired |
+| `analysis` | `path`, `reason` and `status`: `ok`, `analysis_failed` or `write_failed` |
+
+`api_trace`:
+
+| Field | Meaning |
+|---|---|
+| `max_hits_per_api` | The `--trace-max-hits` value |
+| `apis` | `api`, `status` (`set`, `pending` when the module never loaded, `unresolved`, `conflict`, `duplicate` when another entry resolved to the same address, `failed`), `address`, `hits`, `limit_reached` |
+| `calls`, `calls_truncated` | `api`, `address`, `t_ms`, `tid`, `return`, `args` (`value` and optional `text`) |
 
 ### Milestones
 
@@ -299,7 +348,7 @@ D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with ca
 
 D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above. Implemented; not yet run on Windows.
 
-D3. Collection: module and region dumps, a breakpoint-log helper for API tracing, and the `dynamic` section of the report.
+D3. Collection: module and region dumps, API tracing, and a live analysis export. Implemented; not yet run on Windows.
 
 D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop.
 

@@ -17,4 +17,6 @@ namespace HeadlessBatch
     bool CanLaunchNative(const String & file);
     // Run each line of a file as a debugger command; stop at the first failure.
     bool RunScriptLines(const String & script, String & error);
+    // Rerun control-flow and xref analysis over the main module.
+    bool RefreshAnalysis();
 }
