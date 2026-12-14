@@ -7,6 +7,8 @@
 #include "debugger.h"
 #include "filehelper.h"
 #include "filememory.h"
+#include "jansson/jansson_x64dbg.h"
+#include "lz4/lz4file.h"
 #include "module.h"
 #include "stringutils.h"
 #include "value.h"
@@ -164,9 +166,149 @@ namespace
         }
         return false;
     }
+
+    bool runScriptLines(const String & script, String & error)
+    {
+        String text;
+        if(!FileHelper::ReadAllText(script, text))
+        {
+            error = String("Could not read script ") + script;
+            return false;
+        }
+        String line;
+        auto runLine = [&](String current) -> bool
+        {
+            current = StringUtils::Trim(current);
+            if(current.empty() || current.rfind("//", 0) == 0)
+                return true;
+            return cmddirectexec(current.c_str());
+        };
+        for(char ch : text)
+        {
+            if(ch == '\n' || ch == '\r')
+            {
+                if(!runLine(line))
+                {
+                    error = "Script failed.";
+                    return false;
+                }
+                line.clear();
+            }
+            else
+                line.push_back(ch);
+        }
+        if(!line.empty() && !runLine(line))
+        {
+            error = "Script failed.";
+            return false;
+        }
+        return true;
+    }
+
+    bool materializeDatabase(const String & dbPath, String & tempPath, JSON & root, String & error)
+    {
+        root = nullptr;
+        wchar_t tempDir[MAX_PATH] = L"";
+        wchar_t tempFile[MAX_PATH] = L"";
+        if(!GetTempPathW(_countof(tempDir), tempDir) || !GetTempFileNameW(tempDir, L"xdb", 0, tempFile))
+        {
+            error = "Could not create a temporary database copy.";
+            return false;
+        }
+        tempPath = StringUtils::Utf16ToUtf8(tempFile);
+        if(!CopyFileW(StringUtils::Utf8ToUtf16(dbPath).c_str(), tempFile, FALSE))
+        {
+            DeleteFileW(tempFile);
+            error = "Could not copy the database.";
+            return false;
+        }
+        String probe;
+        if(!FileHelper::ReadAllText(tempPath, probe))
+        {
+            DeleteFileW(tempFile);
+            error = "Could not read the database.";
+            return false;
+        }
+        size_t start = 0;
+        while(start < probe.size() && (probe[start] == ' ' || probe[start] == '\t' || probe[start] == '\r' || probe[start] == '\n'))
+            start++;
+        if(start >= probe.size() || probe[start] != '{')
+        {
+            if(LZ4_decompress_fileW(tempFile, tempFile) != LZ4_SUCCESS || !FileHelper::ReadAllText(tempPath, probe))
+            {
+                DeleteFileW(tempFile);
+                error = "Could not decompress the database.";
+                return false;
+            }
+        }
+        json_error_t jsonError = {};
+        root = json_loads(probe.c_str(), 0, &jsonError);
+        if(!root)
+        {
+            DeleteFileW(tempFile);
+            error = "The database is not valid JSON.";
+            return false;
+        }
+        return true;
+    }
+
+    String modulePathFromDatabase(JSON root, const String & fileOverride)
+    {
+        if(!fileOverride.empty())
+            return fileOverride;
+        const char* stored = json_string_value(json_object_get(root, "path"));
+        return stored ? String(stored) : String();
+    }
+
+    duint moduleBaseFromDatabase(JSON root)
+    {
+        return (duint)json_hex_value(json_object_get(root, "base"));
+    }
+
+    bool reopenDatabase(const String & dbPath, const String & modulePath, duint base, String & error)
+    {
+        if(modulePath.empty() || !FileExists(modulePath.c_str()))
+        {
+            error = "The database has no mapped module. Pass --file.";
+            return false;
+        }
+        if(!DbgOpenStaticSession(modulePath.c_str(), base))
+        {
+            error = "Failed to open the module for the database.";
+            return false;
+        }
+        String tempPath;
+        JSON saved = nullptr;
+        if(!materializeDatabase(dbPath, tempPath, saved, error))
+            return false;
+        json_decref(saved);
+        DbLoad(DbLoadSaveType::All, tempPath.c_str());
+        DeleteFileW(StringUtils::Utf8ToUtf16(tempPath).c_str());
+        return true;
+    }
+
+    bool refreshMappedAnalysis()
+    {
+        char moduleName[MAX_MODULE_SIZE] = "";
+        if(!ModNameFromAddr(dbgdebuggedbase(), moduleName, true))
+            return false;
+        auto cfanal = StringUtils::sprintf("cfanal \"%s\", exception", moduleName);
+        auto xrefs = StringUtils::sprintf("analxrefs \"%s\"", moduleName);
+        return cmddirectexec(cfanal.c_str()) && cmddirectexec(xrefs.c_str());
+    }
 }
 
-int RunAnalyzeCommand(int argc, const char* const* argv)
+static String defaultExportPath(const String & db)
+{
+    String out = db;
+    auto slash = out.find_last_of("\\/");
+    auto dot = out.rfind('.');
+    if(dot != String::npos && (slash == String::npos || dot > slash))
+        out.resize(dot);
+    return out + ".json";
+}
+
+static int runAnalyzeBody(int argc, const char* const* argv)
 {
     AnalyzeOptions options;
     String error;
@@ -187,67 +329,255 @@ int RunAnalyzeCommand(int argc, const char* const* argv)
         puts("Failed to open the file for analysis.");
         return 3;
     }
-
-    char moduleName[MAX_MODULE_SIZE] = "";
-    if(!ModNameFromAddr(dbgdebuggedbase(), moduleName, true))
-    {
-        puts("The module did not register.");
-        return 1;
-    }
-
-    auto cfanal = StringUtils::sprintf("cfanal \"%s\", exception", moduleName);
-    auto xrefs = StringUtils::sprintf("analxrefs \"%s\"", moduleName);
-    if(!cmddirectexec(cfanal.c_str()) || !cmddirectexec(xrefs.c_str()))
+    if(!refreshMappedAnalysis())
     {
         puts("Analysis failed.");
         return 1;
     }
-
-    if(!options.script.empty())
+    if(!options.script.empty() && !runScriptLines(options.script, error))
     {
-        // Run the file as debugger commands. The GUI script view is not available
-        // in this batch path, and post-processing scripts are straight command lists.
-        String text;
-        if(!FileHelper::ReadAllText(options.script, text))
-        {
-            printf("Could not read script %s\n", options.script.c_str());
-            return 2;
-        }
-        String line;
-        auto runLine = [&](String current) -> bool
-        {
-            current = StringUtils::Trim(current);
-            if(current.empty() || current.rfind("//", 0) == 0)
-                return true;
-            return cmddirectexec(current.c_str());
-        };
-        for(char ch : text)
-        {
-            if(ch == '\n' || ch == '\r')
-            {
-                if(!runLine(line))
-                {
-                    puts("Script failed.");
-                    return 2;
-                }
-                line.clear();
-            }
-            else
-                line.push_back(ch);
-        }
-        if(!line.empty() && !runLine(line))
-        {
-            puts("Script failed.");
-            return 2;
-        }
+        puts(error.c_str());
+        return 2;
     }
-
-    if(!options.db.empty())
-        DbSave(DbLoadSaveType::All, options.db.c_str(), true);
-
+    if(!options.db.empty() && !DbSave(DbLoadSaveType::All, options.db.c_str(), true))
+    {
+        puts("Failed to write the database.");
+        return 1;
+    }
     if(!options.out.empty() && !AnalysisExportWrite(options.out.c_str(), modeUsed.c_str()))
         return 1;
 
     printf("analyze complete (%s)\n", modeUsed.c_str());
     return 0;
+}
+
+static bool takeFlag(int & index, int argc, const char* const* argv, String & value)
+{
+    if(index + 1 >= argc)
+        return false;
+    value = argv[++index];
+    return true;
+}
+
+static int runExportCommand(int argc, const char* const* argv)
+{
+    String db;
+    String file;
+    String out;
+    String format = "json";
+    for(int i = 0; i < argc; i++)
+    {
+        String arg = argv[i];
+        if(arg == "--db")
+        {
+            if(!takeFlag(i, argc, argv, db))
+            {
+                puts("--db requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--file")
+        {
+            if(!takeFlag(i, argc, argv, file))
+            {
+                puts("--file requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--out")
+        {
+            if(!takeFlag(i, argc, argv, out))
+            {
+                puts("--out requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--format")
+        {
+            if(!takeFlag(i, argc, argv, format))
+            {
+                puts("--format requires json.");
+                return 3;
+            }
+        }
+        else if(arg == "--help" || arg == "-h")
+        {
+            puts("Usage: x64dbg-headless export --db <path> [--file <path>] [--out report.json] [--format json]");
+            return 0;
+        }
+        else
+        {
+            printf("Unknown export option: %s\n", arg.c_str());
+            return 3;
+        }
+    }
+    if(db.empty())
+    {
+        puts("--db is required.");
+        return 3;
+    }
+    if(format != "json")
+    {
+        puts("--format must be json.");
+        return 3;
+    }
+    if(!FileExists(db.c_str()))
+    {
+        printf("File does not exist: %s\n", db.c_str());
+        return 3;
+    }
+    if(out.empty())
+        out = defaultExportPath(db);
+
+    String error;
+    String tempPath;
+    JSON root = nullptr;
+    if(!materializeDatabase(db, tempPath, root, error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
+    String module = modulePathFromDatabase(root, file);
+    duint base = moduleBaseFromDatabase(root);
+    bool haveFile = !module.empty() && FileExists(module.c_str());
+    if(!haveFile)
+    {
+        bool wrote = AnalysisExportWriteDatabase(out.c_str(), root);
+        json_decref(root);
+        DeleteFileW(StringUtils::Utf8ToUtf16(tempPath).c_str());
+        if(!wrote)
+            return 1;
+        puts("export complete (database)");
+        return 0;
+    }
+
+    json_decref(root);
+    if(!DbgOpenStaticSession(module.c_str(), base))
+    {
+        DeleteFileW(StringUtils::Utf8ToUtf16(tempPath).c_str());
+        puts("Failed to open the module for the database.");
+        return 3;
+    }
+    DbLoad(DbLoadSaveType::All, tempPath.c_str());
+    DeleteFileW(StringUtils::Utf8ToUtf16(tempPath).c_str());
+    if(!refreshMappedAnalysis())
+    {
+        puts("Analysis failed.");
+        return 1;
+    }
+    if(!AnalysisExportWrite(out.c_str(), "static"))
+        return 1;
+    puts("export complete (static)");
+    return 0;
+}
+
+static int runScriptCommand(int argc, const char* const* argv)
+{
+    String db;
+    String file;
+    String script;
+    String out;
+    for(int i = 0; i < argc; i++)
+    {
+        String arg = argv[i];
+        if(arg == "--db")
+        {
+            if(!takeFlag(i, argc, argv, db))
+            {
+                puts("--db requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--script")
+        {
+            if(!takeFlag(i, argc, argv, script))
+            {
+                puts("--script requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--file")
+        {
+            if(!takeFlag(i, argc, argv, file))
+            {
+                puts("--file requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--out")
+        {
+            if(!takeFlag(i, argc, argv, out))
+            {
+                puts("--out requires a path.");
+                return 3;
+            }
+        }
+        else if(arg == "--help" || arg == "-h")
+        {
+            puts("Usage: x64dbg-headless script --db <path> --script <file> [--file <path>] [--out report.json]");
+            return 0;
+        }
+        else
+        {
+            printf("Unknown script option: %s\n", arg.c_str());
+            return 3;
+        }
+    }
+    if(db.empty() || script.empty())
+    {
+        puts("--db and --script are required.");
+        return 3;
+    }
+    if(!FileExists(db.c_str()))
+    {
+        printf("File does not exist: %s\n", db.c_str());
+        return 3;
+    }
+
+    String error;
+    String tempPath;
+    JSON root = nullptr;
+    if(!materializeDatabase(db, tempPath, root, error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
+    String module = modulePathFromDatabase(root, file);
+    duint base = moduleBaseFromDatabase(root);
+    json_decref(root);
+    DeleteFileW(StringUtils::Utf8ToUtf16(tempPath).c_str());
+    if(!reopenDatabase(db, module, base, error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
+    if(!runScriptLines(script, error))
+    {
+        puts(error.c_str());
+        return 2;
+    }
+    if(!out.empty() && !AnalysisExportWrite(out.c_str(), "static"))
+        return 1;
+    puts("script complete");
+    return 0;
+}
+
+int RunAnalyzeCommand(int argc, const char* const* argv)
+{
+    if(argc < 1)
+    {
+        puts("Usage: x64dbg-headless analyze|export|script ...");
+        return 3;
+    }
+    String verb = argv[0];
+    if(verb == "export")
+        return runExportCommand(argc - 1, argv + 1);
+    if(verb == "script")
+        return runScriptCommand(argc - 1, argv + 1);
+    if(verb != "analyze")
+    {
+        printf("Unknown command: %s\n", verb.c_str());
+        return 3;
+    }
+    return runAnalyzeBody(argc - 1, argv + 1);
 }

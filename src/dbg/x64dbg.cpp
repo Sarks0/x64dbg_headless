@@ -762,11 +762,11 @@ static const char* parseCommandlineArguments(CommandlineArguments & args)
         argvA[i] = argvS[i].c_str();
     }
 
-    if(argc >= 2 && _stricmp(argvA[1], "analyze") == 0)
+    if(argc >= 2 && (_stricmp(argvA[1], "analyze") == 0 || _stricmp(argvA[1], "export") == 0 || _stricmp(argvA[1], "script") == 0))
     {
         gRunAnalyze = true;
         gAnalyzeArgs.clear();
-        for(int i = 2; i < argc; i++)
+        for(int i = 1; i < argc; i++)
             gAnalyzeArgs.push_back(argvA[i]);
         return nullptr;
     }

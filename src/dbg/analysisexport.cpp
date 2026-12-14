@@ -52,6 +52,26 @@ namespace
             flags.push_back('x');
         return flags.empty() ? String("-") : flags;
     }
+
+    bool writeJsonFile(const char* path, JSON root)
+    {
+        auto wpath = StringUtils::Utf8ToUtf16(path);
+        HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        bool ok = false;
+        if(hFile != INVALID_HANDLE_VALUE)
+        {
+            ok = json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
+            {
+                DWORD written = 0;
+                HANDLE file = (HANDLE)data;
+                return WriteFile(file, buffer, (DWORD)size, &written, nullptr) && written == size ? 0 : -1;
+            }, hFile, JSON_INDENT(1)) == 0;
+            CloseHandle(hFile);
+        }
+        if(!ok)
+            dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to write analysis export \"%s\".\n"), path);
+        return ok;
+    }
 }
 
 bool AnalysisExportWrite(const char* path, const char* mode)
@@ -182,8 +202,16 @@ bool AnalysisExportWrite(const char* path, const char* mode)
         addEdge(block.left, "left");
         addEdge(block.right, "right");
     }
-    json_object_set_new(root, "blocks", blocks);
-    json_object_set_new(root, "edges", edges);
+    if(json_array_size(blocks))
+    {
+        json_object_set_new(root, "blocks", blocks);
+        json_object_set_new(root, "edges", edges);
+    }
+    else
+    {
+        json_decref(blocks);
+        json_decref(edges);
+    }
 
     JSON xrefs = json_array();
     std::vector<XrefEdgeView> xrefEdges;
@@ -220,25 +248,84 @@ bool AnalysisExportWrite(const char* path, const char* mode)
         json_array_append_new(xrefs, item);
     }
     json_object_set_new(root, "xrefs", xrefs);
-
-    auto wpath = StringUtils::Utf8ToUtf16(path);
-    HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    bool ok = false;
-    if(hFile != INVALID_HANDLE_VALUE)
-    {
-        ok = json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
-        {
-            DWORD written = 0;
-            HANDLE file = (HANDLE)data;
-            return WriteFile(file, buffer, (DWORD)size, &written, nullptr) && written == size ? 0 : -1;
-        }, hFile, JSON_INDENT(1)) == 0;
-        CloseHandle(hFile);
-    }
+    bool ok = writeJsonFile(path, root);
     json_decref(root);
-    if(!ok)
-    {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to write analysis export \"%s\".\n"), path);
+    return ok;
+}
+
+bool AnalysisExportWriteDatabase(const char* path, json_t* database)
+{
+    if(!path || !*path || !database)
         return false;
+
+    JSON root = json_object();
+    json_object_set_new(root, "schema", json_string("x64dbg-headless/1"));
+
+    JSON module = json_object();
+    const char* modulePath = json_string_value(json_object_get(database, "path"));
+    const char* sha = json_string_value(json_object_get(database, "sha256"));
+    json_object_set_new(module, "path", json_string(modulePath ? modulePath : ""));
+    if(sha && *sha)
+        json_object_set_new(module, "sha256", json_string(sha));
+    json_object_set_new(module, "base", json_string("0x0"));
+    json_object_set_new(module, "entry", json_string("0x0"));
+    json_object_set_new(module, "mode", json_string("database"));
+    json_object_set_new(module, "packed_hint", json_boolean(false));
+    json_object_set_new(root, "module", module);
+    json_object_set_new(root, "sections", json_array());
+    json_object_set_new(root, "imports", json_array());
+    json_object_set_new(root, "exports", json_array());
+
+    JSON functions = json_array();
+    JSON functionItems = json_object_get(database, "functions");
+    size_t index = 0;
+    JSON item = nullptr;
+    if(json_is_array(functionItems))
+    {
+        json_array_foreach(functionItems, index, item)
+        {
+            const char* start = json_string_value(json_object_get(item, "start"));
+            const char* end = json_string_value(json_object_get(item, "end"));
+            if(!start || !end)
+                continue;
+            JSON out = json_object();
+            json_object_set_new(out, "start", json_string(start));
+            json_object_set_new(out, "end", json_string(end));
+            json_object_set_new(out, "instructions", json_integer((json_int_t)json_hex_value(json_object_get(item, "icount"))));
+            json_object_set_new(out, "source", json_string(json_is_true(json_object_get(item, "manual")) ? "manual" : "cfanal"));
+            json_array_append_new(functions, out);
+        }
     }
-    return true;
+    json_object_set_new(root, "functions", functions);
+
+    JSON xrefs = json_array();
+    JSON xrefItems = json_object_get(database, "xrefs");
+    if(json_is_array(xrefItems))
+    {
+        json_array_foreach(xrefItems, index, item)
+        {
+            const char* target = json_string_value(json_object_get(item, "address"));
+            JSON refs = json_object_get(item, "references");
+            if(!target || !json_is_array(refs))
+                continue;
+            size_t refIndex = 0;
+            JSON ref = nullptr;
+            json_array_foreach(refs, refIndex, ref)
+            {
+                const char* from = json_string_value(json_object_get(ref, "addr"));
+                if(!from)
+                    continue;
+                JSON edge = json_object();
+                json_object_set_new(edge, "from", json_string(from));
+                json_object_set_new(edge, "to", json_string(target));
+                json_object_set_new(edge, "type", json_string(xrefTypeName((XREFTYPE)json_hex_value(json_object_get(ref, "type")))));
+                json_array_append_new(xrefs, edge);
+            }
+        }
+    }
+    json_object_set_new(root, "xrefs", xrefs);
+
+    bool ok = writeJsonFile(path, root);
+    json_decref(root);
+    return ok;
 }

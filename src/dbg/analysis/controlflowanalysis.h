@@ -32,8 +32,8 @@ private:
         BasicBlock(duint start, duint end, duint left, duint right)
             : start(start),
               end(end),
-              left(std::min(left, right)),
-              right(std::max(left, right)),
+              left(left),
+              right(right),
               function(0)
         {
         }

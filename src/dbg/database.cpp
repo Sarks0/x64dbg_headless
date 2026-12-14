@@ -46,7 +46,7 @@ duint dbhash = 0;
 */
 char dbpath[deflen];
 
-void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
+bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
 {
     EXCLUSIVE_ACQUIRE(LockDatabase);
 
@@ -127,14 +127,21 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
 
         char sha256[65] = "";
         char modulePath[MAX_PATH] = "";
+        duint imageBase = 0;
         if(duint base = dbgdebuggedbase())
         {
+            imageBase = base;
             SHARED_ACQUIRE(LockModules);
             if(auto info = ModInfoFromAddr(base))
                 strcpy_s(modulePath, info->path);
         }
-        if(modulePath[0] && Sha256OfFile(modulePath, sha256))
-            json_object_set_new(root, "sha256", json_string(sha256));
+        if(modulePath[0])
+        {
+            json_object_set_new(root, "path", json_string(modulePath));
+            json_object_set_new(root, "base", json_hex(imageBase));
+            if(Sha256OfFile(modulePath, sha256))
+                json_object_set_new(root, "sha256", json_string(sha256));
+        }
     }
 
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
@@ -158,7 +165,7 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
             dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file !(GetLastError() = %s)\n"), error.c_str());
             json_decref(root);
-            return;
+            return false;
         }
 
         if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false))
@@ -172,6 +179,7 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
 
     dprintf(QT_TRANSLATE_NOOP("DBG", "%ums\n"), GetTickCount() - ticks);
     json_decref(root); //free root
+    return true;
 }
 
 void DbLoad(DbLoadSaveType loadType, const char* dbfile)

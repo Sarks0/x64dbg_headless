@@ -1,5 +1,6 @@
 #include "filememory.h"
 
+#include "analysis/controlflowanalysis.h"
 #include "bridgemain.h"
 #include "console.h"
 #include "database.h"
@@ -20,6 +21,7 @@ namespace
         duint addr = 0;
         duint size = 0;
         DWORD protect = PAGE_NOACCESS;
+        bool header = false;
     };
 
     class FileMemoryProvider : public IMemoryProvider
@@ -98,12 +100,20 @@ namespace
 
     DWORD sectionProtect(DWORD characteristics)
     {
-        if((characteristics & IMAGE_SCN_MEM_READ) == 0)
-            return PAGE_NOACCESS;
-        DWORD protect = (characteristics & IMAGE_SCN_MEM_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
-        if(characteristics & IMAGE_SCN_MEM_EXECUTE)
-            protect <<= 4;
-        return protect;
+        const bool read = (characteristics & IMAGE_SCN_MEM_READ) != 0;
+        const bool write = (characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+        const bool execute = (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+        if(execute && write)
+            return PAGE_EXECUTE_READWRITE;
+        if(execute && read)
+            return PAGE_EXECUTE_READ;
+        if(execute)
+            return PAGE_EXECUTE;
+        if(write)
+            return PAGE_READWRITE;
+        if(read)
+            return PAGE_READONLY;
+        return PAGE_NOACCESS;
     }
 
     const MappedSection* FileMemoryProvider::sectionAt(duint addr) const
@@ -211,9 +221,9 @@ namespace
             return false;
         }
 #ifdef _WIN64
-        if(nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
+        if(nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
 #else
-        if(nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386)
+        if(nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
 #endif
         {
             error = "Static mode analyses an image of the same architecture as this build.";
@@ -239,6 +249,7 @@ namespace
             header.addr = mBase;
             header.size = headerBytes;
             header.protect = PAGE_READONLY;
+            header.header = true;
             mSections.push_back(header);
         }
 
@@ -253,7 +264,7 @@ namespace
                 virtualSize = sizeOfImage - virtualAddress;
             uint64_t rawOffset = section->PointerToRawData;
             uint64_t rawSize = section->SizeOfRawData;
-            if(rawOffset == 0 || rawOffset >= file.size())
+            if(rawSize == 0 || rawOffset >= file.size())
                 rawSize = 0;
             else if(rawOffset + rawSize > file.size())
                 rawSize = file.size() - rawOffset;
@@ -351,22 +362,45 @@ namespace
             return true;
         }
 
+        const MappedSection* hit = nullptr;
         const MappedSection* next = nullptr;
         for(const auto & section : mSections)
         {
             if(addr >= section.addr && addr < section.addr + section.size)
             {
-                info->BaseAddress = (PVOID)section.addr;
-                info->AllocationBase = (PVOID)mBase;
-                info->RegionSize = section.size;
-                info->State = MEM_COMMIT;
-                info->Protect = section.protect;
-                info->AllocationProtect = section.protect;
-                info->Type = MEM_IMAGE;
-                return true;
+                // The copied headers overlap a real section when that section
+                // starts inside SizeOfHeaders. The section protection wins.
+                if(!section.header)
+                {
+                    hit = &section;
+                    break;
+                }
+                if(!hit)
+                    hit = &section;
+                continue;
             }
             if(section.addr > addr && (next == nullptr || section.addr < next->addr))
                 next = &section;
+        }
+        if(hit)
+        {
+            duint regionEnd = hit->addr + hit->size;
+            if(hit->header)
+            {
+                for(const auto & section : mSections)
+                {
+                    if(!section.header && section.addr > hit->addr && section.addr < regionEnd)
+                        regionEnd = section.addr;
+                }
+            }
+            info->BaseAddress = (PVOID)hit->addr;
+            info->AllocationBase = (PVOID)mBase;
+            info->RegionSize = regionEnd - hit->addr;
+            info->State = MEM_COMMIT;
+            info->Protect = hit->protect;
+            info->AllocationProtect = hit->protect;
+            info->Type = MEM_IMAGE;
+            return true;
         }
 
         duint holeEnd = next ? next->addr : imageEnd;
@@ -413,7 +447,14 @@ bool DbgOpenStaticSession(const char* path, duint base)
     wchar_t fullPath[MAX_PATH] = L"";
     auto widePath = StringUtils::Utf8ToUtf16(path);
     DWORD fullLen = GetFullPathNameW(widePath.c_str(), _countof(fullPath), fullPath, nullptr);
-    String fullUtf8 = fullLen ? StringUtils::Utf16ToUtf8(fullPath) : String(path);
+    // fullLen includes the null terminator when the buffer is too small, and the buffer is then undefined.
+    String fullUtf8 = (fullLen > 0 && fullLen < _countof(fullPath)) ? StringUtils::Utf16ToUtf8(fullPath) : String(path);
+    if(fullUtf8.empty() || fullUtf8.size() >= _countof(szDebuggeePath))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "The file path is too long."));
+        gFile.clear();
+        return false;
+    }
 
     MemSetProvider(&gFile);
     bIsDebugging = true;
@@ -445,6 +486,8 @@ void DbgCloseStaticSession()
     szDebuggeePath[0] = '\0';
     if(MemGetProvider() == &gFile)
         MemSetProvider(nullptr);
+    DbClear(false);
+    CfSetBlockCache({});
     if(base)
         ModUnload(base);
     gFile.clear();

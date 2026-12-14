@@ -10,7 +10,7 @@ enum class DbLoadSaveType
     All
 };
 
-void DbSave(DbLoadSaveType saveType, const char* dbfile = nullptr, bool disablecompression = false);
+bool DbSave(DbLoadSaveType saveType, const char* dbfile = nullptr, bool disablecompression = false);
 void DbLoad(DbLoadSaveType loadType, const char* dbfile = nullptr);
 void DbClose();
 void DbClear(bool terminating = false);
