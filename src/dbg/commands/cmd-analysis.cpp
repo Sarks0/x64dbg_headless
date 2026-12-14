@@ -18,12 +18,97 @@
 #include "TraceRecord.h"
 #include "dbghelp_safe.h"
 
+static bool isExceptionSwitch(const char* arg)
+{
+    return arg && (_stricmp(arg, "exception") == 0 || _stricmp(arg, "true") == 0 || strcmp(arg, "1") == 0);
+}
+
+static bool analysisRangeFromSelection(duint & base, duint & size)
+{
+    SELECTIONDATA sel = {};
+    if(!GuiSelectionGet(GUI_DISASSEMBLY, &sel) || !sel.start)
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "No disassembly selection!"));
+        return false;
+    }
+    base = MemFindBaseAddr(sel.start, &size);
+    if(!base || !size || !MemIsValidReadPtr(base))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Invalid or unreadable range!"));
+        return false;
+    }
+    return true;
+}
+
+static bool analysisRangeFromModule(const char* module, duint & base, duint & size)
+{
+    auto modBase = ModBaseFromName(module);
+    if(!modBase)
+    {
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid module \"%s\"!\n"), module);
+        return false;
+    }
+    // One memory region, matching the selection form. The entry point's region
+    // is the code the GUI analysed when the cursor was on the entry point.
+    // SizeOfImage includes the headers, and a sweep from the DOS header is not
+    // that region.
+    auto entry = ModEntryFromAddr(modBase);
+    base = MemFindBaseAddr(entry ? entry : modBase, &size);
+    if(!base || !size || !MemIsValidReadPtr(base))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Invalid or unreadable range!"));
+        return false;
+    }
+    return true;
+}
+
+// [module | start, size], and for cfanal an optional trailing exception switch.
+// A lone "1"/"true"/"exception" keeps the disassembly selection and enables the switch.
+// "cfanal start, 1" stays a range: the switch is consumed in the two-argument form
+// only when the first argument is a loaded module.
+static bool analysisRangeFromArgs(int argc, char* argv[], bool allowExceptionSwitch, duint & base, duint & size, bool & exceptionDirectory)
+{
+    exceptionDirectory = false;
+    int first = 1;
+    int last = argc; // exclusive
+    if(allowExceptionSwitch && last > first && isExceptionSwitch(argv[last - 1]))
+    {
+        int remaining = last - first - 1;
+        bool consume = remaining == 0 || remaining == 2;
+        if(remaining == 1 && ModBaseFromName(argv[first]))
+            consume = true;
+        if(consume)
+        {
+            exceptionDirectory = true;
+            last--;
+        }
+    }
+
+    int count = last - first;
+    if(count == 0)
+        return analysisRangeFromSelection(base, size);
+    if(count == 1)
+        return analysisRangeFromModule(argv[first], base, size);
+    if(count == 2)
+    {
+        if(!valfromstring(argv[first], &base, false) || !valfromstring(argv[first + 1], &size, false) || !base || !size || !MemIsValidReadPtr(base))
+        {
+            dputs(QT_TRANSLATE_NOOP("DBG", "Invalid or unreadable range!"));
+            return false;
+        }
+        return true;
+    }
+    dputs(QT_TRANSLATE_NOOP("DBG", "Too many arguments!"));
+    return false;
+}
+
 bool cbInstrAnalyse(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, false, base, size, exceptionDirectory))
+        return false;
     LinearAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -33,10 +118,11 @@ bool cbInstrAnalyse(int argc, char* argv[])
 
 bool cbInstrExanalyse(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, false, base, size, exceptionDirectory))
+        return false;
     ExceptionDirectoryAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -46,13 +132,11 @@ bool cbInstrExanalyse(int argc, char* argv[])
 
 bool cbInstrCfanalyse(int argc, char* argv[])
 {
-    bool exceptionDirectory = false;
-    if(argc > 1)
-        exceptionDirectory = true;
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, true, base, size, exceptionDirectory))
+        return false;
     ControlFlowAnalysis anal(base, size, exceptionDirectory);
     anal.Analyse();
     anal.SetMarkers();
@@ -62,10 +146,11 @@ bool cbInstrCfanalyse(int argc, char* argv[])
 
 bool cbInstrAnalyseNukem(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    duint base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, false, base, size, exceptionDirectory))
+        return false;
     Analyse_nukem(base, size);
     GuiUpdateAllViews();
     return true;
@@ -73,10 +158,11 @@ bool cbInstrAnalyseNukem(int argc, char* argv[])
 
 bool cbInstrAnalxrefs(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    auto base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, false, base, size, exceptionDirectory))
+        return false;
     XrefsAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();
@@ -110,10 +196,11 @@ bool cbInstrAnalrecur(int argc, char* argv[])
 
 bool cbInstrAnalyseadv(int argc, char* argv[])
 {
-    SELECTIONDATA sel;
-    GuiSelectionGet(GUI_DISASSEMBLY, &sel);
+    duint base = 0;
     duint size = 0;
-    auto base = MemFindBaseAddr(sel.start, &size);
+    bool exceptionDirectory = false;
+    if(!analysisRangeFromArgs(argc, argv, false, base, size, exceptionDirectory))
+        return false;
     AdvancedAnalysis anal(base, size);
     anal.Analyse();
     anal.SetMarkers();

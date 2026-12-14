@@ -198,6 +198,16 @@ x64dbg_add_test(
     TARGET_LINK_LIBRARIES user32
 )
 
+x64dbg_add_test(
+    NAME analysis_oracle
+    TARGET_COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/GS->" "$<$<CXX_COMPILER_ID:MSVC>:/GR->" "$<$<CXX_COMPILER_ID:MSVC>:/Zl>"
+    TARGET_LINK_LIBRARIES kernel32
+    TARGET_LINK_OPTIONS
+        "LINKER:/entry:start"
+        "LINKER:/incremental:no"
+        "LINKER:/nodefaultlib"
+)
+
 x64dbg_add_membp_test()
 
 # random_dll intentionally remains excluded while its scaffold stays disabled.

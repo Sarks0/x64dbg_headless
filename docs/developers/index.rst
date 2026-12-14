@@ -14,3 +14,5 @@ This section contains documentation intended to help developers to write code re
    plugins/index
    functions/index
    tracefile
+   headless-engine
+   headless-session-inventory

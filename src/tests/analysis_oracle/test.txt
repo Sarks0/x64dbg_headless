@@ -1,0 +1,6 @@
+settingset Events, EntryBreakpoint, 0
+settingset Events, TlsCallbacks, 0
+settingset Events, TlsCallbacksSystem, 0
+settingset Events, SystemBreakpoint, 1
+init tests/analysis_oracle.exe
+oraclecheck
