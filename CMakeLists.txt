@@ -1119,6 +1119,10 @@ endif()
 set(headless_SOURCES
 	cmake.toml
 	"src/headless/headless.cpp"
+	"src/headless/json.cpp"
+	"src/headless/json.h"
+	"src/headless/jsonprotocol.cpp"
+	"src/headless/jsonprotocol.h"
 	"src/headless/signaturecheck.cpp"
 	"src/headless/stringutils.cpp"
 	"src/headless/stringutils.h"

@@ -7,6 +7,7 @@
 struct HOST_STARTUP_OPTIONS
 {
     std::wstring userDirectory;
+    bool json = false; // headless: JSON-lines protocol on stdin/stdout
 };
 
 inline HOST_STARTUP_OPTIONS ParseHostStartupOptions()
@@ -23,6 +24,12 @@ inline HOST_STARTUP_OPTIONS ParseHostStartupOptions()
         std::wstring arg = argv[i];
         if(arg == L"--")
             break;
+
+        if(arg == L"-json")
+        {
+            options.json = true;
+            continue;
+        }
 
         std::wstring value;
         if(arg == L"-userdir")

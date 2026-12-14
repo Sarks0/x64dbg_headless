@@ -262,7 +262,7 @@ Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failu
 
 ### Milestones
 
-D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner.
+D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner. Implemented as `headless.exe -json`; the reference is `headless-protocol.md`.
 
 D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above.
 

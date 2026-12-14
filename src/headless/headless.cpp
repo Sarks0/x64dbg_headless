@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "stringutils.h"
+#include "jsonprotocol.h"
 
 #define Cmd(x) DbgCmdExecDirect(x)
 #define Eval(x) DbgValFromString(x)
@@ -22,6 +23,7 @@ static std::vector<SCRIPTTYPEINFO> scriptInfo;
 static int curScriptId = 0;
 static bool dbgStopped = false;
 static DWORD dwGuiThreadId = 0;
+static bool jsonMode = false; // -json: JSON-lines protocol instead of text
 static moodycamel::BlockingConcurrentQueue<std::function<bool()>> queue;
 static constexpr DWORD NoShutdownCtrlType = MAXDWORD;
 static std::atomic<bool> shutdownRequested{ false };
@@ -140,6 +142,12 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
 
+    if(jsonMode && !JsonProtocol::Start())
+    {
+        puts("[headless] -json: could not take over stdin and stdout");
+        return 1;
+    }
+
     shutdownRequested = false;
     consoleCloseRequested = false;
     shutdownCtrlType = NoShutdownCtrlType;
@@ -149,14 +157,35 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     const char* errormsg = DbgInitBlocking();
     if(errormsg)
     {
-        puts(errormsg);
+        if(jsonMode)
+        {
+            JsonProtocol::OnNotice("fatal", errormsg);
+            JsonProtocol::Stop("init_failed");
+        }
+        else
+            puts(errormsg);
         return 1;
     }
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
 
-    puts("[headless] entering command loop...");
+    if(jsonMode)
+        JsonProtocol::Ready();
+    else
+        puts("[headless] entering command loop...");
     std::thread commandThread([]()
     {
+        if(jsonMode)
+        {
+            JsonProtocol::ReadLoop([](std::function<void()> job)
+            {
+                queue.enqueue([job]()
+                {
+                    job();
+                    return true;
+                });
+            }, requestShutdown, shutdownRequested);
+            return;
+        }
         while(!shutdownRequested.load())
         {
             std::string command;
@@ -222,7 +251,12 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
         if(!job())
         {
             if(const auto reason = shutdownCtrlTypeToString(shutdownCtrlType.load()))
-                printf("[headless] shutdown requested by %s\n", reason);
+            {
+                if(jsonMode)
+                    JsonProtocol::OnNotice("shutdown", reason);
+                else
+                    printf("[headless] shutdown requested by %s\n", reason);
+            }
             DbgExit();
             dbgStopped = true;
             if(consoleCloseRequested.load())
@@ -238,6 +272,8 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     commandThreadHandle = nullptr;
     stopRedirectLog();
     SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
+    if(jsonMode)
+        JsonProtocol::Stop("exit");
     return 0;
 }
 
@@ -247,7 +283,8 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 {
     if(dbgStopped) //there can be no more messages if the debugger stopped = IGNORE
     {
-        printf("[WARN] Ignored %s (%d)\n", guimsg2str(type), type);
+        if(!jsonMode)
+            printf("[WARN] Ignored %s (%d)\n", guimsg2str(type), type);
         return nullptr;
     }
 
@@ -294,7 +331,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
         break;
 
     case GUI_SYMBOL_LOG_ADD:
-        printf("[SYMBOL] %s", (const char*)param1);
+        if(jsonMode)
+            JsonProtocol::OnNotice("symbol", (const char*)param1);
+        else
+            printf("[SYMBOL] %s", (const char*)param1);
         if(param1)
         {
             std::string line = std::string("[SYMBOL] ") + (const char*)param1;
@@ -304,7 +344,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 
     case GUI_ADD_MSG_TO_LOG_HTML:
     case GUI_ADD_MSG_TO_LOG:
-        printf("%s", (const char*)param1);
+        if(jsonMode)
+            JsonProtocol::OnLog((const char*)param1);
+        else
+            printf("%s", (const char*)param1);
         appendRedirectedLog((const char*)param1);
         break;
 
@@ -319,7 +362,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
     case GUI_SET_DEBUG_STATE:
     {
         auto s = DBGSTATE(duint(param1));
-        printf("[STATE] %s\n", dbgstate2str(s));
+        if(jsonMode)
+            JsonProtocol::OnState(s);
+        else
+            printf("[STATE] %s\n", dbgstate2str(s));
     }
     break;
 
@@ -479,7 +525,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 
     default:
     {
-        printf("[TODO] Not implemented %s (%d)\n", guimsg2str(type), type);
+        if(jsonMode)
+            JsonProtocol::OnNotice("unhandled_gui_message", guimsg2str(type));
+        else
+            printf("[TODO] Not implemented %s (%d)\n", guimsg2str(type), type);
         break;
     }
     }
@@ -503,6 +552,7 @@ int main(int argc, char* argv[])
     // Construct user directory from executable name
     auto hMainModule = GetModuleHandleW(nullptr);
     const auto startupOptions = ParseHostStartupOptions();
+    jsonMode = startupOptions.json;
 
     std::wstring userDirectory;
     if(!startupOptions.userDirectory.empty())

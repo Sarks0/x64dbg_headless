@@ -65,3 +65,9 @@ Still open: `initstatic` in the GUI build (no thread or register state behind a 
 ## Next: dynamic analysis
 
 The goal is dynamic malware analysis driven by an external application, with no GUI, in a container. The plan is in the Dynamic analysis section of `docs/developers/headless-engine.md`: D1 JSON protocol and events, D2 `run` batch command, D3 collection, D4 hardening, D5 network transports, client library, and container image. The container environment is not chosen yet; the engine and protocol do not depend on it.
+
+## D1 — implemented, not yet run on Windows
+
+`headless.exe -json` speaks the line protocol in `docs/developers/headless-protocol.md`: `ping`, `cmd`, `eval`, `state`, `read_memory`, `wait`, and `shutdown`, with pushed events for process, thread, module, debug-string, exception, and breakpoint callbacks, state changes, and log output. Without `-json` the text protocol is unchanged.
+
+Checked here: `src/headless/tests/json_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; a 300,000-input mutation fuzz of the parser is clean; the changed headless and core sources type-check with MinGW-w64; `json_smoke.py` passes against a stand-in server. Not checked: an MSVC build and `json_smoke.py` against a real `headless.exe` and the analysis oracle.

@@ -721,6 +721,7 @@ public:
     String userDir;
     std::vector<std::string> plugins;
     bool testing = false;
+    bool json = false;
     bool help = false;
 
     CommandlineArguments() : ArgumentParser(ArchValue("x32dbg", "x64dbg"))
@@ -738,6 +739,7 @@ public:
         addString("-cf", commandFile, "Specifies the path and name of a script file. This script file is executed as soon as the debugger is started.");
         addStrings("-plugin", plugins, "Preload a plugin by direct path. Can be specified multiple times.");
         addBool("-testing", testing, "Enable one-shot testing mode.");
+        addBool("-json", json, "headless: JSON-lines protocol on stdin/stdout. This is handled by the host and is accepted here for completeness.");
 
         addString("-p", pid, "Alias for -pid.");
         addString("-a", pid, "Alias for -pid.");
