@@ -71,3 +71,11 @@ The goal is dynamic malware analysis driven by an external application, with no 
 `headless.exe -json` speaks the line protocol in `docs/developers/headless-protocol.md`: `ping`, `cmd`, `eval`, `state`, `read_memory`, `wait`, and `shutdown`, with pushed events for process, thread, module, debug-string, exception, and breakpoint callbacks, state changes, and log output. Without `-json` the text protocol is unchanged.
 
 Checked here: `src/headless/tests/json_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; a 300,000-input mutation fuzz of the parser is clean; the changed headless and core sources type-check with MinGW-w64; `json_smoke.py` passes against a stand-in server. Not checked: an MSVC build and `json_smoke.py` against a real `headless.exe` and the analysis oracle.
+
+## D2 — implemented, not yet run on Windows
+
+`headless.exe run --file <sample>` launches the sample at the system breakpoint, contains its process tree in a job object, runs an optional pre-script, lets the sample run to exit or `--timeout`, runs an optional post-script on a timeout, and writes a `x64dbg-headless/run-1` report with the event log (`--out`). It exits with 0 when the sample exited, 4 on a timeout, 5 if the process was lost, 2 on a script failure, and 3 when it cannot start. Details are in the "What D2 implements" part of `docs/developers/headless-engine.md`.
+
+Checked here: `src/dbg/tests/runpolicy_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer; `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 in C++14 mode. Not checked: an MSVC build and `src/headless/tests/run_smoke.py` against a real `headless.exe`.
+
+Open points for D3/D4: `--dump-dir` and the `dynamic` object of the analysis report (D3); `--hide` (D4).

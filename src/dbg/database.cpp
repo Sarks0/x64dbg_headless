@@ -46,10 +46,17 @@ duint dbhash = 0;
 */
 char dbpath[deflen];
 static bool dbSaveImageIdentity = false;
+static char dbpathOverride[deflen] = "";
 
 void DbSetSaveImageIdentity(bool enabled)
 {
     dbSaveImageIdentity = enabled;
+}
+
+void DbSetPathOverride(const char* path)
+{
+    EXCLUSIVE_ACQUIRE(LockDatabase);
+    strcpy_s(dbpathOverride, path ? path : "");
 }
 
 bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
@@ -413,7 +420,15 @@ void DbSetPath(const char* Directory, const char* ModulePath)
     }
 
     // The database file path may be relative (dbbasepath) or a full path
-    if(ModulePath)
+    if(ModulePath && dbpathOverride[0])
+    {
+        // A headless run reads and writes only the file it was given, so a
+        // database left by an earlier session of a same-named module is not
+        // loaded into this one.
+        strcpy_s(dbpath, dbpathOverride);
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Database file: %s\n"), dbpath);
+    }
+    else if(ModulePath)
     {
         ASSERT_TRUE(strlen(ModulePath) > 0);
 

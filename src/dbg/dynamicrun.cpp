@@ -1,0 +1,727 @@
+// `headless run`: launch a sample under the debugger, run it to exit or a
+// timeout, and write a report. See docs/developers/headless-engine.md
+// (Dynamic analysis, D2).
+
+#include "analyze.h"
+#include "command.h"
+#include "console.h"
+#include "database.h"
+#include "debugger.h"
+#include "jansson/jansson_x64dbg.h"
+#include "memory.h"
+#include "plugin_loader.h"
+#include "runpolicy.h"
+#include "sha256.h"
+#include "stringutils.h"
+
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+namespace
+{
+    // Callback registrations are keyed by plugin handle. Loaded plugins get
+    // small sequential handles; this value does not collide with them.
+    const int RecorderHandle = 0x52554E31;
+    const size_t MaxEvents = 20000;
+    const size_t MaxDebugString = 4096;
+    const uint64_t DefaultTimeoutSeconds = 60;
+    const uint64_t MaxTimeoutSeconds = 7ull * 24 * 60 * 60;
+    const DWORD MaxChildrenListed = 256;
+
+    struct RunOptions
+    {
+        String file;
+        String arguments;
+        String pre;
+        String post;
+        String db;
+        String out;
+        uint64_t timeoutSeconds = DefaultTimeoutSeconds;
+    };
+
+    const char* const Usage =
+        "Usage: x64dbg-headless run --file <sample> [--args \"...\"] [--pre <script>] [--post <script>]\n"
+        "                          [--timeout <seconds>] [--db <path>] [--out report.json]";
+
+    JSON hexJson(duint value)
+    {
+        char buffer[32];
+        sprintf_s(buffer, "0x%llx", (unsigned long long)value);
+        return json_string(buffer);
+    }
+
+    bool parseSeconds(const String & text, uint64_t & out)
+    {
+        if(text.empty() || text.size() > 12)
+            return false;
+        uint64_t value = 0;
+        for(char ch : text)
+        {
+            if(ch < '0' || ch > '9')
+                return false;
+            value = value * 10 + uint64_t(ch - '0');
+        }
+        out = value;
+        return true;
+    }
+
+    bool parseRunOptions(int argc, const char* const* argv, RunOptions & options, String & error)
+    {
+        auto take = [&](int & i, String & value) -> bool
+        {
+            if(i + 1 >= argc)
+                return false;
+            value = argv[++i];
+            return true;
+        };
+        for(int i = 0; i < argc; i++)
+        {
+            String arg = argv[i];
+            String* target = nullptr;
+            if(arg == "--file")
+                target = &options.file;
+            else if(arg == "--args")
+                target = &options.arguments;
+            else if(arg == "--pre")
+                target = &options.pre;
+            else if(arg == "--post")
+                target = &options.post;
+            else if(arg == "--db")
+                target = &options.db;
+            else if(arg == "--out")
+                target = &options.out;
+            else if(arg == "--timeout")
+            {
+                String text;
+                if(!take(i, text) || !parseSeconds(text, options.timeoutSeconds) || options.timeoutSeconds == 0 || options.timeoutSeconds > MaxTimeoutSeconds)
+                {
+                    error = "--timeout requires whole seconds from 1 to 604800.";
+                    return false;
+                }
+                continue;
+            }
+            else if(arg == "--help" || arg == "-h")
+            {
+                error = Usage;
+                return false;
+            }
+            else
+            {
+                error = "Unknown run option: " + arg;
+                return false;
+            }
+            if(!take(i, *target))
+            {
+                error = arg + " requires a value.";
+                return false;
+            }
+        }
+        if(options.file.empty())
+        {
+            error = "--file is required.";
+            return false;
+        }
+        if(options.arguments.size() >= deflen)
+        {
+            error = "--args is too long.";
+            return false;
+        }
+        if(options.db.size() >= deflen)
+        {
+            error = "--db path is too long.";
+            return false;
+        }
+        return true;
+    }
+
+    // Events recorded from the debug loop. Field names match the JSON protocol's
+    // events (docs/developers/headless-protocol.md), plus t_ms since launch.
+    std::mutex gEventLock;
+    JSON gEvents = nullptr;
+    size_t gEventCount = 0;
+    bool gEventsTruncated = false;
+    std::atomic<bool> gSawExit{ false };
+    std::atomic<DWORD> gExitCode{ 0 };
+    ULONGLONG gStartTick = 0;
+
+    JSON newEvent(const char* name)
+    {
+        JSON item = json_object();
+        json_object_set_new(item, "event", json_string(name));
+        return item;
+    }
+
+    void record(JSON item)
+    {
+        json_object_set_new(item, "t_ms", json_integer((json_int_t)(GetTickCount64() - gStartTick)));
+        std::lock_guard<std::mutex> lock(gEventLock);
+        if(!gEvents || gEventCount >= MaxEvents)
+        {
+            if(gEvents)
+                gEventsTruncated = true;
+            json_decref(item);
+            return;
+        }
+        json_array_append_new(gEvents, item);
+        gEventCount++;
+    }
+
+    const char* breakpointType(BPXTYPE type)
+    {
+        switch(type)
+        {
+        case bp_normal:
+            return "software";
+        case bp_hardware:
+            return "hardware";
+        case bp_memory:
+            return "memory";
+        case bp_dll:
+            return "dll";
+        case bp_exception:
+            return "exception";
+        default:
+            return "none";
+        }
+    }
+
+    String debugString(const OUTPUT_DEBUG_STRING_INFO* info)
+    {
+        size_t units = info->nDebugStringLength;
+        if(units > MaxDebugString)
+            units = MaxDebugString;
+        if(!units || !info->lpDebugStringData)
+            return String();
+        if(info->fUnicode)
+        {
+            std::vector<wchar_t> wide(units + 1, L'\0');
+            if(!MemRead((duint)info->lpDebugStringData, wide.data(), units * sizeof(wchar_t)))
+                return String();
+            return StringUtils::Utf16ToUtf8(wide.data());
+        }
+        std::vector<char> narrow(units + 1, '\0');
+        if(!MemRead((duint)info->lpDebugStringData, narrow.data(), units))
+            return String();
+        return String(narrow.data());
+    }
+
+    void cbRecord(CBTYPE type, void* info)
+    {
+        if(!info)
+            return;
+        switch(type)
+        {
+        case CB_CREATEPROCESS:
+        {
+            auto data = (PLUG_CB_CREATEPROCESS*)info;
+            JSON item = newEvent("create_process");
+            if(data->fdProcessInfo)
+            {
+                json_object_set_new(item, "pid", json_integer(data->fdProcessInfo->dwProcessId));
+                json_object_set_new(item, "tid", json_integer(data->fdProcessInfo->dwThreadId));
+            }
+            if(data->CreateProcessInfo)
+            {
+                json_object_set_new(item, "base", hexJson((duint)data->CreateProcessInfo->lpBaseOfImage));
+                json_object_set_new(item, "entry", hexJson((duint)data->CreateProcessInfo->lpStartAddress));
+            }
+            if(data->DebugFileName)
+                json_object_set_new(item, "path", json_string(data->DebugFileName));
+            record(item);
+            break;
+        }
+        case CB_EXITPROCESS:
+        {
+            auto data = (PLUG_CB_EXITPROCESS*)info;
+            JSON item = newEvent("exit_process");
+            if(data->ExitProcess)
+            {
+                gExitCode = data->ExitProcess->dwExitCode;
+                json_object_set_new(item, "code", json_integer(data->ExitProcess->dwExitCode));
+                json_object_set_new(item, "code_hex", hexJson(data->ExitProcess->dwExitCode));
+            }
+            record(item);
+            gSawExit = true;
+            break;
+        }
+        case CB_CREATETHREAD:
+        {
+            auto data = (PLUG_CB_CREATETHREAD*)info;
+            JSON item = newEvent("create_thread");
+            json_object_set_new(item, "tid", json_integer(data->dwThreadId));
+            if(data->CreateThread)
+                json_object_set_new(item, "start", hexJson((duint)data->CreateThread->lpStartAddress));
+            record(item);
+            break;
+        }
+        case CB_EXITTHREAD:
+        {
+            auto data = (PLUG_CB_EXITTHREAD*)info;
+            JSON item = newEvent("exit_thread");
+            json_object_set_new(item, "tid", json_integer(data->dwThreadId));
+            if(data->ExitThread)
+                json_object_set_new(item, "code", json_integer(data->ExitThread->dwExitCode));
+            record(item);
+            break;
+        }
+        case CB_SYSTEMBREAKPOINT:
+            record(newEvent("system_breakpoint"));
+            break;
+        case CB_LOADDLL:
+        {
+            auto data = (PLUG_CB_LOADDLL*)info;
+            JSON item = newEvent("load_dll");
+            if(data->modname)
+                json_object_set_new(item, "name", json_string(data->modname));
+            if(data->LoadDll)
+                json_object_set_new(item, "base", hexJson((duint)data->LoadDll->lpBaseOfDll));
+            if(data->modInfo)
+            {
+                if(data->modInfo->ImageSize)
+                    json_object_set_new(item, "size", hexJson(data->modInfo->ImageSize));
+                if(data->modInfo->LoadedImageName[0])
+                    json_object_set_new(item, "path", json_string(data->modInfo->LoadedImageName));
+            }
+            record(item);
+            break;
+        }
+        case CB_UNLOADDLL:
+        {
+            auto data = (PLUG_CB_UNLOADDLL*)info;
+            JSON item = newEvent("unload_dll");
+            if(data->UnloadDll)
+                json_object_set_new(item, "base", hexJson((duint)data->UnloadDll->lpBaseOfDll));
+            record(item);
+            break;
+        }
+        case CB_OUTPUTDEBUGSTRING:
+        {
+            auto data = (PLUG_CB_OUTPUTDEBUGSTRING*)info;
+            if(!data->DebugString)
+                break;
+            JSON item = newEvent("debug_string");
+            // json_string rejects invalid UTF-8 (an ANSI string, for example);
+            // keep the event and drop the text in that case.
+            if(JSON text = json_string(debugString(data->DebugString).c_str()))
+                json_object_set_new(item, "text", text);
+            record(item);
+            break;
+        }
+        case CB_EXCEPTION:
+        {
+            auto data = (PLUG_CB_EXCEPTION*)info;
+            if(!data->Exception)
+                break;
+            const auto & exceptionRecord = data->Exception->ExceptionRecord;
+            JSON item = newEvent("exception");
+            json_object_set_new(item, "code", hexJson(exceptionRecord.ExceptionCode));
+            json_object_set_new(item, "address", hexJson((duint)exceptionRecord.ExceptionAddress));
+            json_object_set_new(item, "first_chance", json_boolean(data->Exception->dwFirstChance != 0));
+            json_object_set_new(item, "flags", hexJson(exceptionRecord.ExceptionFlags));
+            JSON parameters = json_array();
+            DWORD count = exceptionRecord.NumberParameters;
+            if(count > EXCEPTION_MAXIMUM_PARAMETERS)
+                count = EXCEPTION_MAXIMUM_PARAMETERS;
+            for(DWORD i = 0; i < count; i++)
+                json_array_append_new(parameters, hexJson(exceptionRecord.ExceptionInformation[i]));
+            json_object_set_new(item, "parameters", parameters);
+            record(item);
+            break;
+        }
+        case CB_BREAKPOINT:
+        {
+            auto data = (PLUG_CB_BREAKPOINT*)info;
+            if(!data->breakpoint)
+                break;
+            const auto & bp = *data->breakpoint;
+            JSON item = newEvent("breakpoint");
+            json_object_set_new(item, "type", json_string(breakpointType(bp.type)));
+            json_object_set_new(item, "address", hexJson(bp.addr));
+            json_object_set_new(item, "hit_count", json_integer(bp.hitCount));
+            if(bp.name[0])
+                json_object_set_new(item, "name", json_string(bp.name));
+            if(bp.mod[0])
+                json_object_set_new(item, "module", json_string(bp.mod));
+            record(item);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    const CBTYPE RecordedEvents[] =
+    {
+        CB_CREATEPROCESS,
+        CB_EXITPROCESS,
+        CB_CREATETHREAD,
+        CB_EXITTHREAD,
+        CB_SYSTEMBREAKPOINT,
+        CB_LOADDLL,
+        CB_UNLOADDLL,
+        CB_OUTPUTDEBUGSTRING,
+        CB_EXCEPTION,
+        CB_BREAKPOINT,
+    };
+
+    void startRecording()
+    {
+        {
+            std::lock_guard<std::mutex> lock(gEventLock);
+            gEvents = json_array();
+            gEventCount = 0;
+            gEventsTruncated = false;
+        }
+        gSawExit = false;
+        gExitCode = 0;
+        gStartTick = GetTickCount64();
+        for(auto type : RecordedEvents)
+            pluginregistercallback(RecorderHandle, type, cbRecord);
+    }
+
+    // Returns the recorded events (owned by the caller) and stops recording.
+    JSON stopRecording(bool & truncated)
+    {
+        for(auto type : RecordedEvents)
+            pluginunregistercallback(RecorderHandle, type);
+        std::lock_guard<std::mutex> lock(gEventLock);
+        JSON events = gEvents ? gEvents : json_array();
+        gEvents = nullptr;
+        truncated = gEventsTruncated;
+        return events;
+    }
+
+    // Every process the sample starts stays in this job, and closing the job
+    // (including when headless.exe exits or crashes) terminates all of them.
+    class ProcessJob
+    {
+    public:
+        ~ProcessJob()
+        {
+            close();
+        }
+
+        bool contain(HANDLE process, String & error)
+        {
+            mJob = CreateJobObjectW(nullptr, nullptr);
+            if(!mJob)
+            {
+                error = "Could not create a job object for the process tree.";
+                return false;
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+            // Also suppress error dialogs for children: nobody is there to close them.
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            if(!SetInformationJobObject(mJob, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            {
+                error = "Could not configure the job object.";
+                return false;
+            }
+            if(!process || !AssignProcessToJobObject(mJob, process))
+            {
+                error = "Could not place the process in a job object, so its child processes could not be contained.";
+                return false;
+            }
+            return true;
+        }
+
+        // Processes still alive in the job, other than the sample itself.
+        JSON survivors(DWORD samplePid) const
+        {
+            JSON list = json_array();
+            if(!mJob)
+                return list;
+            std::vector<unsigned char> buffer(sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + MaxChildrenListed * sizeof(ULONG_PTR));
+            auto ids = (JOBOBJECT_BASIC_PROCESS_ID_LIST*)buffer.data();
+            // ERROR_MORE_DATA still fills the list as far as it fits.
+            if(!QueryInformationJobObject(mJob, JobObjectBasicProcessIdList, ids, (DWORD)buffer.size(), nullptr) && GetLastError() != ERROR_MORE_DATA)
+                return list;
+            for(DWORD i = 0; i < ids->NumberOfProcessIdsInList; i++)
+            {
+                DWORD pid = (DWORD)ids->ProcessIdList[i];
+                if(pid == samplePid)
+                    continue;
+                JSON item = json_object();
+                json_object_set_new(item, "pid", json_integer(pid));
+                if(HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))
+                {
+                    wchar_t image[MAX_PATH * 2] = L"";
+                    DWORD size = _countof(image);
+                    if(QueryFullProcessImageNameW(process, 0, image, &size))
+                        json_object_set_new(item, "image", json_string(StringUtils::Utf16ToUtf8(image).c_str()));
+                    CloseHandle(process);
+                }
+                json_array_append_new(list, item);
+            }
+            return list;
+        }
+
+        void close()
+        {
+            if(!mJob)
+                return;
+            TerminateJobObject(mJob, 1);
+            CloseHandle(mJob);
+            mJob = nullptr;
+        }
+
+    private:
+        HANDLE mJob = nullptr;
+    };
+
+    bool writeJsonFile(const String & path, JSON root)
+    {
+        HANDLE hFile = CreateFileW(StringUtils::Utf8ToUtf16(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if(hFile == INVALID_HANDLE_VALUE)
+            return false;
+        bool ok = json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
+        {
+            DWORD written = 0;
+            return WriteFile((HANDLE)data, buffer, (DWORD)size, &written, nullptr) && written == size ? 0 : -1;
+        }, hFile, JSON_INDENT(1)) == 0;
+        CloseHandle(hFile);
+        return ok;
+    }
+
+    String fullPath(const String & path)
+    {
+        wchar_t buffer[MAX_PATH * 2] = L"";
+        DWORD length = GetFullPathNameW(StringUtils::Utf8ToUtf16(path).c_str(), _countof(buffer), buffer, nullptr);
+        if(length == 0 || length >= _countof(buffer))
+            return path;
+        return StringUtils::Utf16ToUtf8(buffer);
+    }
+
+    String temporaryDatabase()
+    {
+        wchar_t directory[MAX_PATH] = L"";
+        wchar_t file[MAX_PATH] = L"";
+        if(!GetTempPathW(_countof(directory), directory) || !GetTempFileNameW(directory, L"xrn", 0, file))
+            return String();
+        // GetTempFileName creates the file. Remove it, so the session starts
+        // with no database to load.
+        DeleteFileW(file);
+        return StringUtils::Utf16ToUtf8(file);
+    }
+
+    const char* resultName(RunEnd end)
+    {
+        switch(end)
+        {
+        case RunEnd::Exited:
+            return "exited";
+        case RunEnd::Timeout:
+            return "timeout";
+        case RunEnd::Lost:
+            return "lost";
+        default:
+            return "none";
+        }
+    }
+
+    JSON scriptJson(const String & path, const char* status)
+    {
+        JSON item = json_object();
+        json_object_set_new(item, "path", json_string(path.c_str()));
+        json_object_set_new(item, "status", json_string(status));
+        return item;
+    }
+
+    // Everything that must happen however the run ends: stop the session, kill
+    // the process tree, stop recording, and put the database path back.
+    struct RunGuard
+    {
+        ProcessJob job;
+        String temporaryDb;
+        bool recording = false;
+
+        ~RunGuard()
+        {
+            if(dbgisdebugging())
+                cmddirectexec("stop");
+            job.close();
+            if(recording)
+            {
+                bool truncated = false;
+                json_decref(stopRecording(truncated));
+            }
+            DbSetPathOverride(nullptr);
+            if(!temporaryDb.empty())
+            {
+                DeleteFileW(StringUtils::Utf8ToUtf16(temporaryDb).c_str());
+                DeleteFileW(StringUtils::Utf8ToUtf16(temporaryDb + ".bak").c_str());
+            }
+        }
+    };
+}
+
+int RunDynamicCommand(int argc, const char* const* argv)
+{
+    RunOptions options;
+    String error;
+    if(!parseRunOptions(argc, argv, options, error))
+    {
+        puts(error.c_str());
+        return error == Usage ? 0 : 3;
+    }
+    options.file = fullPath(options.file);
+    if(!FileExists(options.file.c_str()))
+    {
+        printf("File does not exist: %s\n", options.file.c_str());
+        return 3;
+    }
+    for(const String* script : { &options.pre, &options.post })
+    {
+        if(!script->empty() && !FileExists(script->c_str()))
+        {
+            printf("Script does not exist: %s\n", script->c_str());
+            return 3;
+        }
+    }
+    if(!HeadlessBatch::CanLaunchNative(options.file))
+    {
+        puts("The file is not a native PE for this build's architecture.");
+        return 3;
+    }
+
+    RunGuard guard;
+    // The session reads and writes only --db, or a temporary database that is
+    // deleted afterwards. A database from an earlier run of a same-named
+    // sample (with its breakpoints) is never loaded.
+    String database = options.db.empty() ? temporaryDatabase() : fullPath(options.db);
+    if(database.empty() || database.size() >= deflen)
+    {
+        puts("Could not choose a database file.");
+        return 3;
+    }
+    if(options.db.empty())
+        guard.temporaryDb = database;
+    DbSetPathOverride(database.c_str());
+
+    startRecording();
+    guard.recording = true;
+    ULONGLONG started = GetTickCount64();
+
+    if(!HeadlessBatch::OpenSuspended(options.file, options.arguments) || !fdProcessInfo || !fdProcessInfo->hProcess)
+    {
+        puts("Failed to start the process at the system breakpoint.");
+        return 3;
+    }
+    // Contain the tree before any of the sample's code runs.
+    DWORD samplePid = fdProcessInfo->dwProcessId;
+    if(!guard.job.contain(fdProcessInfo->hProcess, error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
+
+    const char* preStatus = options.pre.empty() ? "none" : "ok";
+    const char* postStatus = options.post.empty() ? "none" : "skipped";
+    bool scriptFailed = false;
+    RunPolicy policy(GetTickCount64() + options.timeoutSeconds * 1000);
+
+    if(!options.pre.empty() && !HeadlessBatch::RunScriptLines(options.pre, error))
+    {
+        printf("Pre-script failed: %s\n", error.c_str());
+        preStatus = "failed";
+        scriptFailed = true;
+    }
+
+    if(!scriptFailed)
+    {
+        while(true)
+        {
+            RunObservation observation;
+            observation.debugging = dbgisdebugging();
+            observation.running = observation.debugging && dbgisrunning();
+            observation.sawExitProcess = gSawExit;
+            observation.nowMs = GetTickCount64();
+            auto action = policy.step(observation);
+            if(action == RunAction::Finish)
+                break;
+            if(action == RunAction::Continue)
+            {
+                // erun passes a pending first-chance exception to the sample's
+                // own handlers instead of swallowing it.
+                if(!cmddirectexec("erun"))
+                    Sleep(10);
+            }
+            else if(action == RunAction::Pause)
+                cmddirectexec("pause");
+            else
+                Sleep(10);
+        }
+
+        if(!options.post.empty() && policy.end() == RunEnd::Timeout && policy.paused() && dbgisdebugging() && !dbgisrunning())
+        {
+            if(HeadlessBatch::RunScriptLines(options.post, error))
+                postStatus = "ok";
+            else
+            {
+                printf("Post-script failed: %s\n", error.c_str());
+                postStatus = "failed";
+                scriptFailed = true;
+            }
+        }
+    }
+
+    // Record what is still running before the tree is killed.
+    JSON children = guard.job.survivors(samplePid);
+    if(dbgisdebugging())
+        cmddirectexec("stop"); // also saves the database
+    guard.job.close();
+    bool truncated = false;
+    JSON events = stopRecording(truncated);
+    guard.recording = false;
+    ULONGLONG duration = GetTickCount64() - started;
+
+    const char* result = !options.pre.empty() && strcmp(preStatus, "failed") == 0 ? "pre_script_failed" : resultName(policy.end());
+    int exitCode = scriptFailed ? 2 : RunExitCode(policy.end());
+
+    bool reportOk = true;
+    if(!options.out.empty())
+    {
+        JSON root = json_object();
+        json_object_set_new(root, "schema", json_string("x64dbg-headless/run-1"));
+        JSON sample = json_object();
+        json_object_set_new(sample, "path", json_string(options.file.c_str()));
+        char sha[65] = "";
+        if(Sha256OfFile(options.file.c_str(), sha))
+            json_object_set_new(sample, "sha256", json_string(sha));
+        json_object_set_new(sample, "arguments", json_string(options.arguments.c_str()));
+        json_object_set_new(root, "sample", sample);
+        json_object_set_new(root, "result", json_string(result));
+        if(gSawExit)
+            json_object_set_new(root, "exit_code", json_integer(gExitCode.load()));
+        if(policy.end() == RunEnd::Timeout)
+            json_object_set_new(root, "paused_at_end", json_boolean(policy.paused()));
+        json_object_set_new(root, "timeout_seconds", json_integer((json_int_t)options.timeoutSeconds));
+        json_object_set_new(root, "duration_ms", json_integer((json_int_t)duration));
+        json_object_set_new(root, "continues", json_integer(policy.continues()));
+        json_object_set_new(root, "pause_requests", json_integer(policy.pauseRequests()));
+        json_object_set_new(root, "pre_script", scriptJson(options.pre, preStatus));
+        json_object_set_new(root, "post_script", scriptJson(options.post, postStatus));
+        if(!options.db.empty())
+            json_object_set_new(root, "database", json_string(database.c_str()));
+        json_object_set_new(root, "children_terminated", children);
+        children = nullptr;
+        json_object_set_new(root, "events", events);
+        events = nullptr;
+        json_object_set_new(root, "events_truncated", json_boolean(truncated));
+        reportOk = writeJsonFile(options.out, root);
+        json_decref(root);
+        if(!reportOk)
+            printf("Failed to write the report: %s\n", options.out.c_str());
+    }
+    json_decref(children);
+    json_decref(events);
+
+    printf("run complete (%s", result);
+    if(gSawExit)
+        printf(", exit code %u", (unsigned)gExitCode.load());
+    printf(")\n");
+    if(!reportOk && exitCode == 0)
+        return 1;
+    return exitCode;
+}

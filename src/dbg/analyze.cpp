@@ -145,7 +145,7 @@ namespace
         return bIsDebugging;
     }
 
-    bool openSuspended(const String & file)
+    bool openSuspended(const String & file, const String & arguments = String())
     {
         // Suspended means stopped at the system breakpoint, before TLS callbacks
         // and the entry point. A user setting that skips that breakpoint would run
@@ -154,6 +154,8 @@ namespace
         bool hadSetting = BridgeSettingGetUint("Events", "SystemBreakpoint", &previous);
         BridgeSettingSetUint("Events", "SystemBreakpoint", 1);
         auto command = StringUtils::sprintf("init \"%s\"", escapeArg(file).c_str());
+        if(!arguments.empty())
+            command += StringUtils::sprintf(", \"%s\"", escapeArg(arguments).c_str());
         bool ok = cmddirectexec(command.c_str()) && waitUntilPaused();
         if(hadSetting)
             BridgeSettingSetUint("Events", "SystemBreakpoint", previous);
@@ -604,13 +606,31 @@ static int runScriptCommand(int argc, const char* const* argv)
     return 0;
 }
 
+namespace HeadlessBatch
+{
+    bool OpenSuspended(const String & file, const String & arguments)
+    {
+        return openSuspended(file, arguments);
+    }
+
+    bool CanLaunchNative(const String & file)
+    {
+        return canLaunchNative(file);
+    }
+
+    bool RunScriptLines(const String & script, String & error)
+    {
+        return runScriptLines(script, error);
+    }
+}
+
 int RunAnalyzeCommand(int argc, const char* const* argv)
 {
     // export and script reopen the image from the path and base saved here.
     DbSetSaveImageIdentity(true);
     if(argc < 1)
     {
-        puts("Usage: x64dbg-headless analyze|export|script ...");
+        puts("Usage: x64dbg-headless analyze|export|script|run ...");
         return 3;
     }
     String verb = argv[0];
@@ -618,6 +638,8 @@ int RunAnalyzeCommand(int argc, const char* const* argv)
         return runExportCommand(argc - 1, argv + 1);
     if(verb == "script")
         return runScriptCommand(argc - 1, argv + 1);
+    if(verb == "run")
+        return RunDynamicCommand(argc - 1, argv + 1);
     if(verb != "analyze")
     {
         printf("Unknown command: %s\n", verb.c_str());

@@ -171,6 +171,7 @@ x64dbg-headless analyze --file <path> [--base 0x...] [--mode static|suspended|au
                         [--script post.x64dbg] [--db <path>] [--out report.json]
 x64dbg-headless export  --db <path> --format json
 x64dbg-headless script  --db <path> --script <file>
+x64dbg-headless run     --file <sample> [--timeout <seconds>] ...   (see Batch run below)
 ```
 
 `analyze` selects the provider, file-backs `ModLoad`, runs the analysis commands over the module, optionally runs the script, saves the `.dd` when `--db` is set, and writes schema v1 when `--out` is set. `export` reopens a `.dd` and writes JSON. Blocks and edges are present when the database has them or when export reruns `cfanal` on a mapped image; a `.dd` saved by today's GUI has function ranges and no blocks, and the exporter omits `blocks` and `edges` in that case rather than inventing them. `script` reopens the database, runs the script, and can export again.
@@ -260,11 +261,43 @@ The sequence follows `analyzeHeadless`: launch at the system breakpoint, run the
 
 Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failure, 3 the file or mode cannot be opened, 4 the timeout fired (results are still written), 5 the debugger lost the process unexpectedly.
 
+#### What D2 implements
+
+`--file`, `--args`, `--pre`, `--post`, `--timeout` (whole seconds, default 60, at most 604800), `--db` and `--out`. `--hide` belongs to D4 and `--dump-dir` to D3.
+
+- **Launch.** The sample starts suspended at the system breakpoint, as in `analyze --mode suspended`, with the command line from `--args`. A file that the loader would refuse for this build's architecture exits with 3 before anything is launched.
+- **Containment.** Before any of the sample's code runs, the process is placed in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so every process it starts is killed at the end, and also if `headless.exe` itself dies. If the job cannot be set up, the run fails closed with 3 instead of running uncontained. `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` stops children from raising error dialogs.
+- **Scripts.** The pre-script runs at the system breakpoint. Each line is one debugger command, as in `script`. While the sample runs, every stop (breakpoint or exception) is recorded and the sample is continued with `erun`, which hands exceptions to the sample's own handlers. To act at a breakpoint without stopping, use the breakpoint's log text, condition and command (`SetBreakpointLog`, `SetBreakpointCommand`, `SetBreakpointFastResume`). The post-script runs only when the timeout paused a live process; if the sample exited first there is nothing to script, and the report says `skipped`.
+- **Timeout.** At the deadline the run issues `pause`, retries once after 2.5 seconds, and gives up after 6 seconds (`paused_at_end: false`). The policy is in `src/dbg/runpolicy.h`, with tests in `src/dbg/tests/runpolicy_test.cpp`.
+- **Database.** The session uses `--db` if given, otherwise a temporary file deleted afterwards. A database left next to a same-named sample by an earlier session is never loaded, so old breakpoints cannot fire.
+- **Ending.** On every path, including failures, the run lists the processes still in the job, stops the debug session (which saves the database), and terminates the job.
+
+#### Report
+
+`--out` writes schema `x64dbg-headless/run-1`:
+
+| Field | Meaning |
+|---|---|
+| `sample` | `path`, `sha256`, `arguments` |
+| `result` | `exited`, `timeout`, `lost` or `pre_script_failed` |
+| `exit_code` | The sample's exit code, when it exited |
+| `paused_at_end` | On a timeout, whether the pause succeeded |
+| `timeout_seconds`, `duration_ms` | The limit and the time from launch to the end of cleanup |
+| `continues`, `pause_requests` | How often the run resumed the sample and asked it to pause |
+| `pre_script`, `post_script` | `path` and `status`: `none`, `ok`, `failed` or `skipped` |
+| `database` | The `--db` path, when given |
+| `children_terminated` | `pid` and `image` of every other process still in the job at the end |
+| `events`, `events_truncated` | The event log, capped at 20000 entries |
+
+Events use the names and fields of the JSON protocol's events (`create_process`, `exit_process`, `create_thread`, `exit_thread`, `system_breakpoint`, `load_dll`, `unload_dll`, `debug_string`, `exception`, `breakpoint`), plus `t_ms`, milliseconds since launch. Addresses are lowercase hex strings.
+
+`src/headless/tests/run_smoke.py` checks a run to exit, a timeout, and a child process killed at the end, on Windows.
+
 ### Milestones
 
 D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner. Implemented as `headless.exe -json`; the reference is `headless-protocol.md`.
 
-D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above.
+D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above. Implemented; not yet run on Windows.
 
 D3. Collection: module and region dumps, a breakpoint-log helper for API tracing, and the `dynamic` section of the report.
 
