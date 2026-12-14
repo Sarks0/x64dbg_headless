@@ -19,14 +19,6 @@
 #include "stringformat.h"
 #include "simplescript.h"
 
-static bool rejectStaticExecution()
-{
-    if(!MemHasStaticProvider())
-        return false;
-    dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
-    return true;
-}
-
 static bool isInt3Exception()
 {
     if(getLastExceptionInfo().ExceptionRecord.ExceptionCode != EXCEPTION_BREAKPOINT)
@@ -54,7 +46,7 @@ static bool skipInt3Stepping(int argc, char* argv[])
 
 bool cbDebugRunInternal(int argc, char* argv[], HistoryAction history)
 {
-    if(rejectStaticExecution())
+    if(MemRejectStaticExecution())
         return false;
     // History handling
     if(history == history_record)
@@ -520,7 +512,7 @@ bool cbDebugContinue(int argc, char* argv[])
 
 bool cbDebugStepInto(int argc, char* argv[])
 {
-    if(rejectStaticExecution())
+    if(MemRejectStaticExecution())
         return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
@@ -594,7 +586,7 @@ static bool IsRepeated(const Zydis & zydis)
 
 bool cbDebugStepOver(int argc, char* argv[])
 {
-    if(rejectStaticExecution())
+    if(MemRejectStaticExecution())
         return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
@@ -630,7 +622,7 @@ bool cbDebugseStepOver(int argc, char* argv[])
 
 bool cbDebugStepOut(int argc, char* argv[])
 {
-    if(rejectStaticExecution())
+    if(MemRejectStaticExecution())
         return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
@@ -651,7 +643,7 @@ bool cbDebugeStepOut(int argc, char* argv[])
 
 bool cbDebugSkip(int argc, char* argv[])
 {
-    if(rejectStaticExecution())
+    if(MemRejectStaticExecution())
         return false;
     duint skiprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &skiprepeat, false))

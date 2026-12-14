@@ -6,7 +6,9 @@
 
 #include "memory.h"
 #include "memoryprovider.h"
+#include "console.h"
 #include "debugger.h"
+#include "TitanEngine/TitanEngine.h"
 #include "patches.h"
 #include "threading.h"
 #include "thread.h"
@@ -21,11 +23,13 @@
 #define ROUND_TO_PAGES(Size)    (((ULONG_PTR)(Size) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
 static ULONG fallbackCookie = 0;
+static bool IgnoreThisRead(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, SIZE_T nSize, SIZE_T* lpNumberOfBytesRead);
 static IMemoryProvider* gProvider = nullptr;
+static ProcessMemoryProvider gProcessProvider;
 
 IMemoryProvider* MemGetProvider()
 {
-    return gProvider;
+    return gProvider ? gProvider : &gProcessProvider;
 }
 
 void MemSetProvider(IMemoryProvider* provider)
@@ -36,6 +40,49 @@ void MemSetProvider(IMemoryProvider* provider)
 bool MemHasStaticProvider()
 {
     return gProvider && gProvider->mode() == ProviderMode::Static;
+}
+
+bool MemRejectStaticExecution()
+{
+    if(!MemHasStaticProvider())
+        return false;
+    dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
+    return true;
+}
+
+bool ProcessMemoryProvider::read(duint addr, void* dest, duint size, duint* bytesRead)
+{
+    SIZE_T local = 0;
+    if(!fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    if(IgnoreThisRead(fdProcessInfo->hProcess, (LPVOID)addr, dest, (SIZE_T)size, &local))
+    {
+        if(bytesRead)
+            *bytesRead = (duint)local;
+        return true;
+    }
+    bool ok = MemoryReadSafe(fdProcessInfo->hProcess, (LPVOID)addr, dest, (SIZE_T)size, &local);
+    if(bytesRead)
+        *bytesRead = (duint)local;
+    return ok;
+}
+
+bool ProcessMemoryProvider::write(duint addr, const void* src, duint size, duint* bytesWritten)
+{
+    SIZE_T local = 0;
+    if(!fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    bool ok = MemoryWriteSafe(fdProcessInfo->hProcess, (LPVOID)addr, src, (SIZE_T)size, &local);
+    if(bytesWritten)
+        *bytesWritten = (duint)local;
+    return ok;
+}
+
+bool ProcessMemoryProvider::query(duint addr, MEMORY_BASIC_INFORMATION* info)
+{
+    if(!info || !fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    return VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)addr, info, sizeof(*info)) != 0;
 }
 std::map<Range, MEMPAGE, RangeCompare> memoryPages;
 bool bListAllPages = false;
@@ -662,7 +709,7 @@ bool MemRead(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfBytesRe
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
         auto readSuccess = MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
@@ -687,10 +734,10 @@ bool MemReadUnsafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, S
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
-    if(auto* provider = MemGetProvider())
+    if(MemHasStaticProvider())
     {
         duint read = 0;
-        bool ok = provider->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
+        bool ok = MemGetProvider()->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
         if(lpNumberOfBytesRead)
             *lpNumberOfBytesRead = read;
         return ok;
@@ -721,7 +768,7 @@ bool MemReadUnsafe(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfB
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
         auto readSuccess = MemReadUnsafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
@@ -778,7 +825,7 @@ bool MemWrite(duint BaseAddress, const void* Buffer, duint Size, duint* NumberOf
     while(writeSize)
     {
         SIZE_T bytesWritten = 0;
-        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
         auto writeSuccess = MemoryWriteSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, writeSize, &bytesWritten);
         *NumberOfBytesWritten += bytesWritten;
         if(!writeSuccess)
@@ -1175,7 +1222,7 @@ bool MemReadDumb(duint BaseAddress, void* Buffer, duint Size)
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
         if(!MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
             success = false;
         offset += readSize;

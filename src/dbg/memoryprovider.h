@@ -20,3 +20,17 @@ public:
     virtual bool query(duint addr, MEMORY_BASIC_INFORMATION* info) = 0;
     virtual ProviderMode mode() const = 0;
 };
+
+// Live debuggee. read/write/query call the same process APIs the debugger used
+// before the seam existed.
+class ProcessMemoryProvider : public IMemoryProvider
+{
+public:
+    bool read(duint addr, void* dest, duint size, duint* bytesRead) override;
+    bool write(duint addr, const void* src, duint size, duint* bytesWritten) override;
+    bool query(duint addr, MEMORY_BASIC_INFORMATION* info) override;
+    ProviderMode mode() const override
+    {
+        return ProviderMode::Process;
+    }
+};

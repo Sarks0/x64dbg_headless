@@ -8,6 +8,7 @@ class IMemoryProvider;
 IMemoryProvider* MemGetProvider();
 void MemSetProvider(IMemoryProvider* provider);
 bool MemHasStaticProvider();
+bool MemRejectStaticExecution();
 
 struct SimplePage;
 void MemUpdateMap();
