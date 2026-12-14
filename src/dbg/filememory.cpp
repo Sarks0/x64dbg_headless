@@ -120,38 +120,43 @@ namespace
     {
         if(delta == 0)
             return true;
-        if(mImage.size() < sizeof(IMAGE_DOS_HEADER))
+        PIMAGE_NT_HEADERS nt = nullptr;
+        if(!NT_SUCCESS(ModImageNtHeaders((duint)mImage.data(), mImage.size(), &nt)))
         {
-            error = "Image is too small to relocate.";
+            error = "Mapped image headers are not valid for relocation.";
             return false;
         }
-        auto dos = (PIMAGE_DOS_HEADER)mImage.data();
-        auto nt = (PIMAGE_NT_HEADERS)(mImage.data() + dos->e_lfanew);
-        auto & dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        const auto optionalSize = nt->FileHeader.SizeOfOptionalHeader;
+        const uint64_t directoryEnd = nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
+                                      ? FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory) + (uint64_t)(IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY)
+                                      : FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory) + (uint64_t)(IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY);
+        if(optionalSize < directoryEnd || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
+            return true;
+        auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if(dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_BASE_RELOCATION))
             return true;
-        if((uint64_t)dir.VirtualAddress + dir.Size > mImage.size())
+        uint64_t cursor = dir.VirtualAddress;
+        uint64_t end = cursor + dir.Size;
+        if(end < cursor || end > mImage.size())
         {
             error = "Relocation directory is outside the image.";
             return false;
         }
-        auto cursor = dir.VirtualAddress;
-        auto end = dir.VirtualAddress + dir.Size;
         while(cursor + sizeof(IMAGE_BASE_RELOCATION) <= end)
         {
             auto block = (PIMAGE_BASE_RELOCATION)(mImage.data() + cursor);
-            if(block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || cursor + block->SizeOfBlock > end)
+            if(block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION))
+                break;
+            uint64_t blockEnd = cursor + block->SizeOfBlock;
+            if(blockEnd < cursor || blockEnd > end)
                 break;
             auto count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
             auto entries = (WORD*)(block + 1);
-            for(DWORD i = 0; i < count; i++)
+            for(size_t i = 0; i < count; i++)
             {
                 WORD type = entries[i] >> 12;
                 WORD offset = entries[i] & 0xFFF;
                 uint64_t rva = (uint64_t)block->VirtualAddress + offset;
-                if(rva >= mImage.size())
-                    continue;
-                auto patch = mImage.data() + rva;
                 if(type == IMAGE_REL_BASED_ABSOLUTE)
                     continue;
                 if(type == IMAGE_REL_BASED_HIGHLOW)
@@ -159,18 +164,18 @@ namespace
                     if(rva + sizeof(DWORD) > mImage.size())
                         continue;
                     DWORD value = 0;
-                    memcpy(&value, patch, sizeof(value));
+                    memcpy(&value, mImage.data() + rva, sizeof(value));
                     value += (DWORD)delta;
-                    memcpy(patch, &value, sizeof(value));
+                    memcpy(mImage.data() + rva, &value, sizeof(value));
                 }
                 else if(type == IMAGE_REL_BASED_DIR64)
                 {
                     if(rva + sizeof(uint64_t) > mImage.size())
                         continue;
                     uint64_t value = 0;
-                    memcpy(&value, patch, sizeof(value));
+                    memcpy(&value, mImage.data() + rva, sizeof(value));
                     value += (uint64_t)delta;
-                    memcpy(patch, &value, sizeof(value));
+                    memcpy(mImage.data() + rva, &value, sizeof(value));
                 }
                 else
                 {
@@ -178,7 +183,7 @@ namespace
                     return false;
                 }
             }
-            cursor += block->SizeOfBlock;
+            cursor = blockEnd;
         }
         return true;
     }
@@ -197,13 +202,10 @@ namespace
             error = "Invalid DOS header.";
             return false;
         }
-        if((uint64_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) > file.size())
-        {
-            error = "PE header is outside the file.";
-            return false;
-        }
-        auto nt = (PIMAGE_NT_HEADERS)(file.data() + dos->e_lfanew);
-        if(nt->Signature != IMAGE_NT_SIGNATURE)
+        // Same bounds as the debugger's module loader, including SizeOfOptionalHeader.
+        // IMAGE_FIRST_SECTION follows that field, not sizeof(IMAGE_NT_HEADERS).
+        PIMAGE_NT_HEADERS nt = nullptr;
+        if(!NT_SUCCESS(ModImageNtHeaders((duint)file.data(), file.size(), &nt)))
         {
             error = "Invalid PE header.";
             return false;
@@ -243,25 +245,21 @@ namespace
         auto section = IMAGE_FIRST_SECTION(nt);
         for(WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, section++)
         {
-            uint64_t sectionEnd = (uint64_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) + (uint64_t)(i + 1) * sizeof(IMAGE_SECTION_HEADER);
-            if(sectionEnd > file.size())
-            {
-                error = "Section table is outside the file.";
-                return false;
-            }
-            duint virtualSize = section->Misc.VirtualSize ? section->Misc.VirtualSize : section->SizeOfRawData;
-            if(virtualSize == 0)
+            uint64_t virtualAddress = section->VirtualAddress;
+            uint64_t virtualSize = section->Misc.VirtualSize ? section->Misc.VirtualSize : section->SizeOfRawData;
+            if(virtualSize == 0 || virtualAddress >= sizeOfImage)
                 continue;
-            if((uint64_t)section->VirtualAddress + virtualSize > sizeOfImage)
-                virtualSize = sizeOfImage > section->VirtualAddress ? sizeOfImage - section->VirtualAddress : 0;
-            if(virtualSize == 0)
-                continue;
-            duint rawSize = section->SizeOfRawData;
-            if((uint64_t)section->PointerToRawData + rawSize > file.size())
-                rawSize = section->PointerToRawData < file.size() ? (duint)file.size() - section->PointerToRawData : 0;
-            duint copySize = std::min(rawSize, virtualSize);
-            if(copySize && section->PointerToRawData)
-                memcpy(mImage.data() + section->VirtualAddress, file.data() + section->PointerToRawData, copySize);
+            if(virtualAddress + virtualSize > sizeOfImage)
+                virtualSize = sizeOfImage - virtualAddress;
+            uint64_t rawOffset = section->PointerToRawData;
+            uint64_t rawSize = section->SizeOfRawData;
+            if(rawOffset == 0 || rawOffset >= file.size())
+                rawSize = 0;
+            else if(rawOffset + rawSize > file.size())
+                rawSize = file.size() - rawOffset;
+            uint64_t copySize = std::min(rawSize, virtualSize);
+            if(copySize)
+                memcpy(mImage.data() + virtualAddress, file.data() + rawOffset, (size_t)copySize);
 
             MappedSection mapped;
             mapped.addr = mBase + section->VirtualAddress;
@@ -276,12 +274,17 @@ namespace
             clear();
             return false;
         }
-        // The on-disk header still says the preferred base. Point it at the mapped base
-        // so a later reader of the in-memory image sees the base MemRead returns.
-        if(delta != 0 && mImage.size() >= sizeof(IMAGE_DOS_HEADER))
+        // The copied header still says the preferred base. Rewrite it only after the
+        // mapped image passes the same header bounds check as the file.
+        if(delta != 0)
         {
-            auto mappedDos = (PIMAGE_DOS_HEADER)mImage.data();
-            auto mappedNt = (PIMAGE_NT_HEADERS)(mImage.data() + mappedDos->e_lfanew);
+            PIMAGE_NT_HEADERS mappedNt = nullptr;
+            if(!NT_SUCCESS(ModImageNtHeaders((duint)mImage.data(), mImage.size(), &mappedNt)))
+            {
+                error = "Mapped image headers are not valid for relocation.";
+                clear();
+                return false;
+            }
             mappedNt->OptionalHeader.ImageBase = mBase;
         }
         return true;
