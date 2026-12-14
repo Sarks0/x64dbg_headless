@@ -2,6 +2,7 @@
 
 #include "bridgemain.h"
 #include "console.h"
+#include "database.h"
 #include "debugger.h"
 #include "memory.h"
 #include "memoryprovider.h"
@@ -406,14 +407,23 @@ bool DbgOpenStaticSession(const char* path, duint base)
         return false;
     }
 
+    wchar_t fullPath[MAX_PATH] = L"";
+    auto widePath = StringUtils::Utf8ToUtf16(path);
+    DWORD fullLen = GetFullPathNameW(widePath.c_str(), _countof(fullPath), fullPath, nullptr);
+    String fullUtf8 = fullLen ? StringUtils::Utf16ToUtf8(fullPath) : String(path);
+
     MemSetProvider(&gFile);
     bIsDebugging = true;
-    if(!ModLoad(gFile.imageBase(), gFile.imageSize(), path, false))
+    dbgsetdebuggedbase(gFile.imageBase());
+    strcpy_s(szDebuggeePath, fullUtf8.c_str());
+    if(!ModLoad(gFile.imageBase(), gFile.imageSize(), fullUtf8.c_str(), false))
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Failed to load module from file."));
         DbgCloseStaticSession();
         return false;
     }
+    DbSetPath(szUserDir, fullUtf8.c_str());
+    DbCheckHash(ModContentHashFromAddr(gFile.imageBase()));
     MemUpdateMap();
     GuiDisasmAt(gFile.entry(), gFile.entry());
     gOpen = true;
@@ -428,6 +438,8 @@ void DbgCloseStaticSession()
     duint base = gFile.imageBase();
     gOpen = false;
     bIsDebugging = false;
+    dbgsetdebuggedbase(0);
+    szDebuggeePath[0] = '\0';
     if(MemGetProvider() == &gFile)
         MemSetProvider(nullptr);
     if(base)

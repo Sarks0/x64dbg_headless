@@ -80,6 +80,7 @@ typedef struct _THREADNAME_INFO
 void dbginit();
 void dbgstop();
 duint dbgdebuggedbase();
+void dbgsetdebuggedbase(duint base);
 duint dbggettimewastedcounter();
 bool dbgisrunning();
 bool dbgisdebugging();

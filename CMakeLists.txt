@@ -367,6 +367,12 @@ set(dbg_SOURCES
 	"src/dbg/memoryprovider.h"
 	"src/dbg/filememory.cpp"
 	"src/dbg/filememory.h"
+	"src/dbg/sha256.cpp"
+	"src/dbg/sha256.h"
+	"src/dbg/analysisexport.cpp"
+	"src/dbg/analysisexport.h"
+	"src/dbg/analyze.cpp"
+	"src/dbg/analyze.h"
 	"src/dbg/mnemonichelp.cpp"
 	"src/dbg/mnemonichelp.h"
 	"src/dbg/module.cpp"
@@ -477,6 +483,7 @@ target_link_libraries(dbg PRIVATE
 	Ws2_32
 	Wininet
 	Iphlpapi
+	bcrypt
 )
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86

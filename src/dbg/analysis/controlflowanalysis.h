@@ -6,6 +6,7 @@
 #include "addrinfo.h"
 #include <functional>
 #include <unordered_set>
+#include <vector>
 
 class ControlFlowAnalysis : public Analysis
 {
@@ -59,6 +60,18 @@ private:
     void Functions();
     void FunctionRanges();
     void insertBlock(const BasicBlock & block);
+
+public:
+    struct BlockRecord
+    {
+        duint start;
+        duint end;
+        duint left;
+        duint right;
+        duint function;
+    };
+
+private:
     const BasicBlock* findBlock(duint start) const;
     void insertParent(duint child, duint parent);
     const UintSet* findParents(duint child) const;
@@ -70,5 +83,8 @@ private:
     std::vector<RUNTIME_FUNCTION> mRuntimeFunctions;
 #endif // _WIN64
 };
+
+void CfSetBlockCache(const std::vector<ControlFlowAnalysis::BlockRecord> & blocks);
+const std::vector<ControlFlowAnalysis::BlockRecord> & CfBlockCache();
 
 #endif //_CONTROLFLOWANALYSIS_H

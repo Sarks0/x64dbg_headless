@@ -17,6 +17,7 @@
 #include "watch.h"
 #include "plugin_loader.h"
 #include "testing.h"
+#include "analyze.h"
 #include "_dbgfunctions.h"
 #include "_exports.h"
 #include <zydis_wrapper.h>
@@ -746,6 +747,9 @@ public:
     }
 };
 
+static bool gRunAnalyze = false;
+static std::vector<String> gAnalyzeArgs;
+
 static const char* parseCommandlineArguments(CommandlineArguments & args)
 {
     int argc = 0;
@@ -756,6 +760,15 @@ static const char* parseCommandlineArguments(CommandlineArguments & args)
     {
         argvS[i] = StringUtils::Utf16ToUtf8(argvW[i]);
         argvA[i] = argvS[i].c_str();
+    }
+
+    if(argc >= 2 && _stricmp(argvA[1], "analyze") == 0)
+    {
+        gRunAnalyze = true;
+        gAnalyzeArgs.clear();
+        for(int i = 2; i < argc; i++)
+            gAnalyzeArgs.push_back(argvA[i]);
+        return nullptr;
     }
 
     try
@@ -785,6 +798,15 @@ static String resolveWorkingDirectory(const CommandlineArguments & args)
 
 static const char* applyCommandlineArguments(const CommandlineArguments & args)
 {
+    if(gRunAnalyze)
+    {
+        std::vector<const char*> argv;
+        argv.reserve(gAnalyzeArgs.size());
+        for(const auto & arg : gAnalyzeArgs)
+            argv.push_back(arg.c_str());
+        ExitProcess(RunAnalyzeCommand((int)argv.size(), argv.empty() ? nullptr : argv.data()));
+    }
+
     auto workingDir = resolveWorkingDirectory(args);
 
     for(const auto & plugin : args.plugins)

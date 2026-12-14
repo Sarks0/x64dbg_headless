@@ -48,9 +48,35 @@ void ControlFlowAnalysis::Analyse()
     dprintf("Analysis finished!\n");
 }
 
+static std::vector<ControlFlowAnalysis::BlockRecord> gBlockCache;
+
+void CfSetBlockCache(const std::vector<ControlFlowAnalysis::BlockRecord> & blocks)
+{
+    gBlockCache = blocks;
+}
+
+const std::vector<ControlFlowAnalysis::BlockRecord> & CfBlockCache()
+{
+    return gBlockCache;
+}
+
 void ControlFlowAnalysis::SetMarkers()
 {
     DbCallbackBatcher batcher;
+
+    std::vector<BlockRecord> blocks;
+    blocks.reserve(mBlocks.size());
+    for(const auto & block : mBlocks)
+    {
+        BlockRecord record;
+        record.start = block.second.start;
+        record.end = block.second.end;
+        record.left = block.second.left;
+        record.right = block.second.right;
+        record.function = block.second.function;
+        blocks.push_back(record);
+    }
+    CfSetBlockCache(blocks);
 
     FunctionDelRange(mBase, mBase + mSize - 1, false);
     auto size = mFunctionRanges.size();

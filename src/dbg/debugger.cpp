@@ -332,6 +332,11 @@ duint dbgdebuggedbase()
     return pDebuggedBase;
 }
 
+void dbgsetdebuggedbase(duint base)
+{
+    pDebuggedBase = base;
+}
+
 duint dbggettimewastedcounter()
 {
     return timeWastedDebugging;

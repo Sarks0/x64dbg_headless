@@ -16,6 +16,9 @@
 #include "watch.h"
 #include "commandline.h"
 #include "database.h"
+#include "debugger.h"
+#include "module.h"
+#include "sha256.h"
 #include "threading.h"
 #include "filehelper.h"
 #include "xrefs.h"
@@ -121,6 +124,17 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             json_object_set_new(root, "hashAlgorithm", json_string("murmurhash"));
             json_object_set_new(root, "hash", json_hex(dbhash));
         }
+
+        char sha256[65] = "";
+        char modulePath[MAX_PATH] = "";
+        if(duint base = dbgdebuggedbase())
+        {
+            SHARED_ACQUIRE(LockModules);
+            if(auto info = ModInfoFromAddr(base))
+                strcpy_s(modulePath, info->path);
+        }
+        if(modulePath[0] && Sha256OfFile(modulePath, sha256))
+            json_object_set_new(root, "sha256", json_string(sha256));
     }
 
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
