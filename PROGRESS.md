@@ -45,3 +45,23 @@ This tree builds with the Wine toolchain in `docs/COMPILE-linux.md` (`cmake/msvc
 ## M9 — done
 
 `src/tests/decompiler_slot` is an optional plugin. On `CB_SAVEDB` it writes `plugins.decompiler_slot.engine = null`. It does not name or run a decompiler. With the DLL in the headless plugins directory, `analyze --db` stored that object and still exited 0. The DLL is not installed by the build, so the batch path does not depend on it.
+
+## Review fixes
+
+After the M0–M9 checks, a review of pull requests 2 and 4 found the issues below. They are fixed in source. This environment has no MSVC toolchain, so the fixes have not been built or rerun against the oracle yet.
+
+- `analyse`, `cfanal`, and the other range commands reject a `start, size` range that leaves the memory region holding `start`. Before, a size such as `-1` wrapped the analysis buffer allocation.
+- Live sessions use the original `ReadProcessMemory` / `VirtualQueryEx` code with the caller's process handle. Only static mode goes through the provider.
+- `packed_hint` is also set for an executable section with no raw bytes (UPX0-style).
+- `path`, `base`, and `sha256` are written to the `.dd` only by the headless batch commands, not by every GUI save.
+- `script` reruns `cfanal` and `analxrefs`, then saves the database back unless `--read-only` is passed.
+- `--mode auto` creates a process only for a PE the Windows loader accepts for this build's architecture.
+- `--mode suspended` forces the system breakpoint for the launch and restores the stored setting.
+- `export` from a database without the image keeps only the saved module's functions and xrefs.
+- `--base` must be nonzero and 64 KiB aligned, and the mapper rejects an image that would wrap the address space.
+
+Still open: `initstatic` in the GUI build (no thread or register state behind a static session, and no lock between `stop` and GUI readers), and the `analyze` / `export` / `script` argument check also running in the GUI executable.
+
+## Next: dynamic analysis
+
+The goal is dynamic malware analysis driven by an external application, with no GUI, in a container. The plan is in the Dynamic analysis section of `docs/developers/headless-engine.md`: D1 JSON protocol and events, D2 `run` batch command, D3 collection, D4 hardening, D5 network transports, client library, and container image. The container environment is not chosen yet; the engine and protocol do not depend on it.

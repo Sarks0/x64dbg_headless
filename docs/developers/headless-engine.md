@@ -213,6 +213,65 @@ M9. An optional decompiler plugin behind the JSON export and `CB_SAVEDB`. No dec
 
 M1 and M2 are the patches to propose upstream, so later rebases of the fork stay small. The static mapper, the schema, and the batch subcommands are fork surface.
 
+## Dynamic analysis
+
+The static modes above describe a sample without running it. The end goal of this fork is dynamic analysis: an external malware-analysis application runs a sample under the debugger, with no GUI, inside a container. Static mode stays as the triage step before detonation and as the report format.
+
+`headless.exe` can already `init`, `run`, step, and set breakpoints, because it loads the full core. What it cannot do is be driven by another program. Its stdin protocol is free text, a failure prints `[FAIL] command failed` with no command identity, and debug events (pause, breakpoint, exception, module load, exit) reach the client only as log lines.
+
+### Environment
+
+The debug engines use the Win32 debug API, so the sample runs on Windows and the debugger runs beside it. The client application talks to the debugger over the network. The engine does not depend on which environment hosts that Windows:
+
+- a Windows VM packaged as a container (QEMU/KVM in a Linux container), with snapshot revert per sample
+- a Windows container on a Windows host, with Hyper-V isolation rather than process isolation (a shared kernel is not a boundary for hostile code)
+- Wine in a Linux container, for building and static runs; its debug API and fidelity are not sufficient for detonation
+
+The headless binary, the protocol, and the client library are the same in all three. The container target is chosen later.
+
+### Protocol
+
+One process, two front ends on one dispatcher, in the way `analyzeHeadless` is a front end on Ghidra's project and analyzers:
+
+- a live API: a long-running `headless.exe --serve` that accepts requests and pushes events
+- a batch CLI: `analyze` (static, above) and `run` (dynamic, below), implemented as a fixed sequence of the same requests
+
+Messages are JSON, one object per line. A transport carries lines: stdio first (the existing command thread), then TCP on a configured address or a named pipe. Requests carry an `id`; each gets exactly one response with that `id`. Events have no `id` and arrive in order.
+
+```json
+{"id": 7, "method": "cmd", "params": {"text": "bp kernel32.CreateFileW"}}
+{"id": 7, "ok": true, "result": {"value": "0x1"}, "log": ["Breakpoint at 00007FF8... set!"]}
+{"event": "paused", "reason": "breakpoint", "cip": "0x7ff8a1b2c3d0", "thread": 4120}
+{"event": "module_loaded", "name": "bcrypt.dll", "base": "0x7ff8a0000000"}
+{"event": "exited", "code": 0}
+```
+
+`cmd` runs any debugger command and returns its result variable and the log lines it produced. Typed methods cover what a client should not parse from logs: `launch`, `attach`, `go` / `pause` / `step`, `wait` (until paused, with a timeout), `read_memory` / `write_memory`, `registers`, `memmap`, `modules`, `dump_module`, `dump_region`, `export` (schema v1), and `shutdown`. Events come from the existing plugin callbacks (`CB_BREAKPOINT`, `CB_EXCEPTION`, `CB_LOADDLL`, `CB_CREATEPROCESS`, `CB_EXITPROCESS`, `CB_PAUSEDEBUG`, `CB_RESUMEDEBUG`), so the GUI build gains the same server as a plugin later.
+
+### Batch run
+
+```text
+x64dbg-headless run --file <sample> [--args "..."] [--pre <script>] [--post <script>]
+                    [--timeout <seconds>] [--hide] [--db <path>] [--out report.json]
+                    [--dump-dir <dir>]
+```
+
+The sequence follows `analyzeHeadless`: launch at the system breakpoint, run the pre-script (breakpoints, conditional logging, debugger hiding), continue until the process exits or the timeout, pause, run the post-script (dumps, final reads), save the `.dd`, write the report, and terminate the process tree. The report is schema v1 plus a `dynamic` object: the event log, breakpoint hit counts, modules loaded at runtime, and the dump files written.
+
+Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failure, 3 the file or mode cannot be opened, 4 the timeout fired (results are still written), 5 the debugger lost the process unexpectedly.
+
+### Milestones
+
+D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner.
+
+D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above.
+
+D3. Collection: module and region dumps, a breakpoint-log helper for API tracing, and the `dynamic` section of the report.
+
+D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop.
+
+D5. TCP and named-pipe transports for `--serve`, a small client library, and one container image built for the chosen environment.
+
 ## Risks
 
 Hidden process assumptions show up as `ModInfoFromAddr == nullptr` and `dbgisdebugging()` false, as well as a bad `hProcess` inside `MemRead`. The static `cfanal` smoke test after M2 is what flushes them.
