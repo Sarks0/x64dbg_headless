@@ -344,7 +344,11 @@ bool dbgisrunning()
 
 bool dbgisdebugging()
 {
-    return bIsDebugging && fdProcessInfo != nullptr && fdProcessInfo->hProcess != nullptr;
+    if(!bIsDebugging)
+        return false;
+    if(fdProcessInfo != nullptr && fdProcessInfo->hProcess != nullptr)
+        return true;
+    return MemHasStaticProvider();
 }
 
 bool dbgisdll()

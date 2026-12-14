@@ -10,6 +10,7 @@ enum HistoryAction
 
 bool cbDebugRunInternal(int argc, char* argv[], HistoryAction history);
 bool cbDebugInit(int argc, char* argv[]);
+bool cbDebugInitStatic(int argc, char* argv[]);
 bool cbDebugStop(int argc, char* argv[]);
 bool cbDebugAttach(int argc, char* argv[]);
 bool cbDebugDetach(int argc, char* argv[]);

@@ -5,6 +5,7 @@
  */
 
 #include "memory.h"
+#include "memoryprovider.h"
 #include "debugger.h"
 #include "patches.h"
 #include "threading.h"
@@ -20,6 +21,22 @@
 #define ROUND_TO_PAGES(Size)    (((ULONG_PTR)(Size) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
 static ULONG fallbackCookie = 0;
+static IMemoryProvider* gProvider = nullptr;
+
+IMemoryProvider* MemGetProvider()
+{
+    return gProvider;
+}
+
+void MemSetProvider(IMemoryProvider* provider)
+{
+    gProvider = provider;
+}
+
+bool MemHasStaticProvider()
+{
+    return gProvider && gProvider->mode() == ProviderMode::Static;
+}
 std::map<Range, MEMPAGE, RangeCompare> memoryPages;
 bool bListAllPages = false;
 bool bQueryWorkingSet = false;
@@ -52,7 +69,10 @@ static std::vector<MEMPAGE> QueryMemPages()
         MEMORY_BASIC_INFORMATION mbi;
         memset(&mbi, 0, sizeof(mbi));
 
-        numBytes = VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)pageStart, &mbi, sizeof(mbi));
+        if(auto* provider = MemGetProvider())
+            numBytes = provider->query(pageStart, &mbi) ? sizeof(mbi) : 0;
+        else
+            numBytes = VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)pageStart, &mbi, sizeof(mbi));
 
         // Only allow pages that are committed/reserved (exclude free memory)
         if(mbi.State != MEM_FREE)
@@ -80,7 +100,7 @@ static std::vector<MEMPAGE> QueryMemPages()
                 {
                     // Module lookup failed; check if it's a file mapping
                     wchar_t szMappedName[sizeof(curPage.info)] = L"";
-                    if((mbi.Type == MEM_MAPPED) &&
+                    if(!MemHasStaticProvider() && (mbi.Type == MEM_MAPPED) &&
                             (GetMappedFileNameW(fdProcessInfo->hProcess, mbi.AllocationBase, szMappedName, MAX_MODULE_SIZE) != 0))
                     {
                         auto bFileNameOnly = false; //TODO: setting for this
@@ -231,7 +251,10 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
             if(pageBase == modBase)
             {
                 MEMPAGE headerPage = {};
-                VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)modBase, &headerPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
+                if(auto* provider = MemGetProvider())
+                    provider->query(modBase, &headerPage.mbi);
+                else
+                    VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)modBase, &headerPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
                 headerPage.mbi.RegionSize = std::min(sections.front().addr - modBase, pageSize);
                 strcpy_s(headerPage.info, currentPage.info);
                 newPages.push_back(headerPage);
@@ -244,7 +267,10 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
                 if(section.addr >= pageBase && section.addr + section.size <= pageBase + currentPage.mbi.RegionSize)
                 {
                     MEMPAGE sectionPage = {};
-                    VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)section.addr, &sectionPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
+                    if(auto* provider = MemGetProvider())
+                        provider->query(section.addr, &sectionPage.mbi);
+                    else
+                        VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)section.addr, &sectionPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
                     sectionPage.mbi.BaseAddress = (PVOID)section.addr;
                     sectionPage.mbi.RegionSize = section.size;
                     sprintf_s(sectionPage.info, " \"%s\"", section.name);
@@ -499,8 +525,10 @@ void MemUpdateMap()
     std::vector<String> errors;
     ProcessFileSections(pageVector, errors);
 
-    // Get a list of threads for information about Kernel/PEB/TEB/Stack ranges
-    ProcessSystemPages(pageVector);
+    // Get a list of threads for information about Kernel/PEB/TEB/Stack ranges.
+    // A static image has no process, PEB, or threads.
+    if(!MemHasStaticProvider())
+        ProcessSystemPages(pageVector);
 
     // Convert the vector to a map
     EXCLUSIVE_ACQUIRE(LockMemoryPages);
@@ -597,6 +625,14 @@ bool MemoryReadSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, 
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
 #endif
+    if(auto* provider = MemGetProvider())
+    {
+        duint read = 0;
+        bool ok = provider->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
+        if(lpNumberOfBytesRead)
+            *lpNumberOfBytesRead = read;
+        return ok;
+    }
     if(IgnoreThisRead(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead))
         return true;
     return MemoryReadSafe(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead);
@@ -626,7 +662,8 @@ bool MemRead(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfBytesRe
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        auto readSuccess = MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
+        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto readSuccess = MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
             break;
@@ -650,6 +687,14 @@ bool MemReadUnsafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, S
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
+    if(auto* provider = MemGetProvider())
+    {
+        duint read = 0;
+        bool ok = provider->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
+        if(lpNumberOfBytesRead)
+            *lpNumberOfBytesRead = read;
+        return ok;
+    }
     if(IgnoreThisRead(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead))
         return true;
     return !!ReadProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead);
@@ -676,7 +721,8 @@ bool MemReadUnsafe(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfB
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        auto readSuccess = MemReadUnsafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
+        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto readSuccess = MemReadUnsafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
             break;
@@ -700,6 +746,14 @@ static bool MemoryWriteSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPCVOID l
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
+    if(auto* provider = MemGetProvider())
+    {
+        duint written = 0;
+        bool ok = provider->write((duint)lpBaseAddress, lpBuffer, (duint)nSize, &written);
+        if(lpNumberOfBytesWritten)
+            *lpNumberOfBytesWritten = written;
+        return ok;
+    }
     return MemoryWriteSafe(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesWritten);
 }
 
@@ -724,7 +778,8 @@ bool MemWrite(duint BaseAddress, const void* Buffer, duint Size, duint* NumberOf
     while(writeSize)
     {
         SIZE_T bytesWritten = 0;
-        auto writeSuccess = MemoryWriteSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, writeSize, &bytesWritten);
+        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto writeSuccess = MemoryWriteSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, writeSize, &bytesWritten);
         *NumberOfBytesWritten += bytesWritten;
         if(!writeSuccess)
             break;
@@ -1120,7 +1175,8 @@ bool MemReadDumb(duint BaseAddress, void* Buffer, duint Size)
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        if(!MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
+        HANDLE process = MemGetProvider() ? nullptr : fdProcessInfo->hProcess;
+        if(!MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
             success = false;
         offset += readSize;
         requestedSize -= readSize;

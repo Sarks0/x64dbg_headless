@@ -14,9 +14,18 @@
 #include "thread.h"
 #include "GetPeArch.h"
 #include "database.h"
+#include "filememory.h"
 #include "exception.h"
 #include "stringformat.h"
 #include "simplescript.h"
+
+static bool rejectStaticExecution()
+{
+    if(!MemHasStaticProvider())
+        return false;
+    dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
+    return true;
+}
 
 static bool isInt3Exception()
 {
@@ -45,6 +54,8 @@ static bool skipInt3Stepping(int argc, char* argv[])
 
 bool cbDebugRunInternal(int argc, char* argv[], HistoryAction history)
 {
+    if(rejectStaticExecution())
+        return false;
     // History handling
     if(history == history_record)
         HistoryRecord();
@@ -178,9 +189,24 @@ bool cbDebugInit(int argc, char* argv[])
     return true;
 }
 
+bool cbDebugInitStatic(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    duint base = 0;
+    if(argc > 2 && !valfromstring(argv[2], &base, false))
+        return false;
+    return DbgOpenStaticSession(argv[1], base);
+}
+
 bool cbDebugStop(int argc, char* argv[])
 {
     EXCLUSIVE_ACQUIRE(LockDebugStartStop);
+    if(MemHasStaticProvider())
+    {
+        DbgCloseStaticSession();
+        return true;
+    }
     if(!hDebugLoopThread)
         return false;
 
@@ -494,6 +520,8 @@ bool cbDebugContinue(int argc, char* argv[])
 
 bool cbDebugStepInto(int argc, char* argv[])
 {
+    if(rejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -566,6 +594,8 @@ static bool IsRepeated(const Zydis & zydis)
 
 bool cbDebugStepOver(int argc, char* argv[])
 {
+    if(rejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -600,6 +630,8 @@ bool cbDebugseStepOver(int argc, char* argv[])
 
 bool cbDebugStepOut(int argc, char* argv[])
 {
+    if(rejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -619,6 +651,8 @@ bool cbDebugeStepOut(int argc, char* argv[])
 
 bool cbDebugSkip(int argc, char* argv[])
 {
+    if(rejectStaticExecution())
+        return false;
     duint skiprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &skiprepeat, false))
         return false;

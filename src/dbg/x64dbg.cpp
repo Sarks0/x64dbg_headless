@@ -144,6 +144,7 @@ static void registercommands()
 
     //debug control
     dbgcmdnew("InitDebug,init,initdbg", cbDebugInit, false); //init debugger arg1:exefile,[arg2:commandline]
+    dbgcmdnew("initstatic", cbDebugInitStatic, false); //map a PE without creating a process. arg1:exefile,[arg2:base]
     dbgcmdnew("StopDebug,stop,dbgstop", cbDebugStop, true); //stop debugger
     dbgcmdnew("AttachDebugger,attach", cbDebugAttach, false); //attach
     dbgcmdnew("DetachDebugger,detach", cbDebugDetach, true); //detach

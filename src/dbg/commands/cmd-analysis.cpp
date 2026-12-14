@@ -574,6 +574,11 @@ bool cbInstrExinfo(int argc, char* argv[])
 
 bool cbInstrTraceexecute(int argc, char* argv[])
 {
+    if(MemHasStaticProvider())
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
+        return false;
+    }
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;

@@ -62,6 +62,11 @@ static bool cbDisableAllBreakpoints(const BREAKPOINT* bp)
 // Software breakpoints
 bool cbDebugSetBPX(int argc, char* argv[]) //bp addr [,name [,type]]
 {
+    if(MemHasStaticProvider())
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
+        return false;
+    }
     if(IsArgumentsLessThan(argc, 2))
         return false;
     char argaddr[deflen] = "";
