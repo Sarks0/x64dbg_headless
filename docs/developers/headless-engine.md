@@ -191,7 +191,7 @@ The Qt `MemoryProvider` and ElfBug keep their current roles. A native port shoul
 
 ## Roadmap
 
-M0. The fork builds and `headless.exe` runs. Inventory `DbgIsDebugging`, `fdProcessInfo`, `ModInfoFromAddr`, `VirtualQueryEx`, and `GuiSelectionGet`. Capture one non-packed x64 binary at the system breakpoint as the RVA oracle: functions, code-to-code xrefs, imports by DLL and symbol.
+M0. The fork builds and `headless.exe` runs under Windows CI. The session inventory is `docs/developers/headless-session-inventory.md`. The suspended-mode RVA oracle is `src/tests/analysis_oracle`: functions, a code-to-code xref to `OracleLeaf`, and kernel32 imports by symbol.
 
 M1. Analysis commands take a module or a `start, size` range. The GUI selection remains the default. `cfanal` keeps its exception-directory switch. An empty or unreadable range returns false. This patch can go upstream.
 

@@ -1,10 +1,12 @@
 # analxrefs/analx
 
-Do xrefs analysis in the module selected in the disassembly view.
+Do xrefs analysis.
 
 ## arguments
 
-This command has no arguments.
+`[module | start, size]`
+
+When no range is given, the command analyses the memory region that contains the disassembly selection. `module` is a loaded module name, with or without its extension, and selects the memory region that contains that module's entry point. `start, size` is an explicit address and size. The command fails when the range is missing or not readable.
 
 ## results
 
