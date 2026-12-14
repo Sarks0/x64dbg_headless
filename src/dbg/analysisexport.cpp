@@ -107,7 +107,11 @@ bool AnalysisExportWrite(const char* path, const char* mode)
         for(WORD i = 0; i < info->headers->FileHeader.NumberOfSections; i++, section++)
         {
             duint virtualSize = section->Misc.VirtualSize ? section->Misc.VirtualSize : section->SizeOfRawData;
-            if(section->SizeOfRawData > 0 && virtualSize > section->SizeOfRawData * 4 && virtualSize - section->SizeOfRawData > 0x1000)
+            // A thin raw section, or an executable section with no file bytes at all
+            // (UPX0-style). A non-executable zero-raw section is ordinary .bss.
+            if(section->SizeOfRawData > 0 && virtualSize > (duint)section->SizeOfRawData * 4 && virtualSize - section->SizeOfRawData > 0x1000)
+                packedHint = true;
+            if(section->SizeOfRawData == 0 && (section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && virtualSize > 0x1000)
                 packedHint = true;
             JSON item = json_object();
             char name[IMAGE_SIZEOF_SHORT_NAME + 1] = "";
@@ -276,6 +280,24 @@ bool AnalysisExportWriteDatabase(const char* path, json_t* database)
     json_object_set_new(root, "imports", json_array());
     json_object_set_new(root, "exports", json_array());
 
+    // A .dd holds every module the session touched. Keep the saved image's
+    // records only; addresses stay RVAs, which is why base is 0x0.
+    String moduleName;
+    if(modulePath)
+    {
+        moduleName = modulePath;
+        auto slash = moduleName.find_last_of("\\/");
+        if(slash != String::npos)
+            moduleName = moduleName.substr(slash + 1);
+    }
+    auto inModule = [&](JSON record)
+    {
+        if(moduleName.empty())
+            return true;
+        const char* mod = json_string_value(json_object_get(record, "module"));
+        return mod && _stricmp(mod, moduleName.c_str()) == 0;
+    };
+
     JSON functions = json_array();
     JSON functionItems = json_object_get(database, "functions");
     size_t index = 0;
@@ -286,7 +308,7 @@ bool AnalysisExportWriteDatabase(const char* path, json_t* database)
         {
             const char* start = json_string_value(json_object_get(item, "start"));
             const char* end = json_string_value(json_object_get(item, "end"));
-            if(!start || !end)
+            if(!start || !end || !inModule(item))
                 continue;
             JSON out = json_object();
             json_object_set_new(out, "start", json_string(start));
@@ -306,7 +328,7 @@ bool AnalysisExportWriteDatabase(const char* path, json_t* database)
         {
             const char* target = json_string_value(json_object_get(item, "address"));
             JSON refs = json_object_get(item, "references");
-            if(!target || !json_is_array(refs))
+            if(!target || !json_is_array(refs) || !inModule(item))
                 continue;
             size_t refIndex = 0;
             JSON ref = nullptr;

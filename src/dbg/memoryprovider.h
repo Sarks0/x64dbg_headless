@@ -3,8 +3,10 @@
 #include "_global.h"
 
 // Memory seam for src/dbg. This is not MemoryProvider in src/cross/widgets/Bridge.h.
-// A null provider means the process-backed code in memory.cpp, so a live debuggee
-// keeps the existing ReadProcessMemory and VirtualQueryEx path.
+// MemSetProvider installs a provider for static mode. With none installed,
+// MemGetProvider returns ProcessMemoryProvider, but the page functions in
+// memory.cpp still call ReadProcessMemory and VirtualQueryEx directly with the
+// caller's process handle, so live debugging is unchanged.
 enum class ProviderMode
 {
     Process,

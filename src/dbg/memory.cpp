@@ -37,6 +37,14 @@ void MemSetProvider(IMemoryProvider* provider)
     gProvider = provider;
 }
 
+// The installed provider in static mode, otherwise null. Live sessions take the
+// original ReadProcessMemory/VirtualQueryEx code with the caller's process handle,
+// so their behavior does not change.
+static IMemoryProvider* staticProvider()
+{
+    return gProvider && gProvider->mode() == ProviderMode::Static ? gProvider : nullptr;
+}
+
 bool MemHasStaticProvider()
 {
     return gProvider && gProvider->mode() == ProviderMode::Static;
@@ -116,7 +124,7 @@ static std::vector<MEMPAGE> QueryMemPages()
         MEMORY_BASIC_INFORMATION mbi;
         memset(&mbi, 0, sizeof(mbi));
 
-        if(auto* provider = MemGetProvider())
+        if(auto* provider = staticProvider())
             numBytes = provider->query(pageStart, &mbi) ? sizeof(mbi) : 0;
         else
             numBytes = VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)pageStart, &mbi, sizeof(mbi));
@@ -301,7 +309,7 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
             if(pageBase == modBase)
             {
                 MEMPAGE headerPage = {};
-                if(auto* provider = MemGetProvider())
+                if(auto* provider = staticProvider())
                     provider->query(modBase, &headerPage.mbi);
                 else
                     VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)modBase, &headerPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
@@ -317,7 +325,7 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
                 if(section.addr >= pageBase && section.addr + section.size <= pageBase + currentPage.mbi.RegionSize)
                 {
                     MEMPAGE sectionPage = {};
-                    if(auto* provider = MemGetProvider())
+                    if(auto* provider = staticProvider())
                         provider->query(section.addr, &sectionPage.mbi);
                     else
                         VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)section.addr, &sectionPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
@@ -677,7 +685,7 @@ bool MemoryReadSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, 
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
 #endif
-    if(auto* provider = MemGetProvider())
+    if(auto* provider = staticProvider())
     {
         duint read = 0;
         bool ok = provider->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
@@ -798,7 +806,7 @@ static bool MemoryWriteSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPCVOID l
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
-    if(auto* provider = MemGetProvider())
+    if(auto* provider = staticProvider())
     {
         duint written = 0;
         bool ok = provider->write((duint)lpBaseAddress, lpBuffer, (duint)nSize, &written);

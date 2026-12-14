@@ -15,6 +15,8 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile = nullptr);
 void DbClose();
 void DbClear(bool terminating = false);
 void DbSetPath(const char* Directory, const char* ModulePath);
+// Write path, base, and sha256 of the debugged image on save (headless batch only).
+void DbSetSaveImageIdentity(bool enabled);
 bool DbCheckHash(duint currentHash);
 duint DbGetHash();
 

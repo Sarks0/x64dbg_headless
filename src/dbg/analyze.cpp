@@ -7,6 +7,7 @@
 #include "debugger.h"
 #include "filehelper.h"
 #include "filememory.h"
+#include "GetPeArch.h"
 #include "jansson/jansson_x64dbg.h"
 #include "lz4/lz4file.h"
 #include "module.h"
@@ -94,6 +95,12 @@ namespace
                     error = "--base requires an address.";
                     return false;
                 }
+                // The loader maps images on a 64 KiB allocation boundary.
+                if(!options.base || (options.base & 0xFFFF) != 0)
+                {
+                    error = "--base must be a nonzero, 64 KiB aligned address.";
+                    return false;
+                }
                 options.hasBase = true;
             }
             else if(arg == "--help" || arg == "-h")
@@ -140,10 +147,30 @@ namespace
 
     bool openSuspended(const String & file)
     {
+        // Suspended means stopped at the system breakpoint, before TLS callbacks
+        // and the entry point. A user setting that skips that breakpoint would run
+        // the target, so force it for this launch and restore the stored value.
+        duint previous = 1;
+        bool hadSetting = BridgeSettingGetUint("Events", "SystemBreakpoint", &previous);
+        BridgeSettingSetUint("Events", "SystemBreakpoint", 1);
         auto command = StringUtils::sprintf("init \"%s\"", escapeArg(file).c_str());
-        if(!cmddirectexec(command.c_str()))
-            return false;
-        return waitUntilPaused();
+        bool ok = cmddirectexec(command.c_str()) && waitUntilPaused();
+        if(hadSetting)
+            BridgeSettingSetUint("Events", "SystemBreakpoint", previous);
+        return ok;
+    }
+
+    // auto falls back to a process only for a PE the loader can run in this build.
+    // A file the static mapper rejected for its format or architecture is not
+    // launched.
+    bool canLaunchNative(const String & file)
+    {
+        auto arch = GetPeArch(StringUtils::Utf8ToUtf16(file).c_str());
+#ifdef _WIN64
+        return arch == PeArch::Native64;
+#else
+        return arch == PeArch::Native86;
+#endif
     }
 
     bool openSession(const AnalyzeOptions & options, String & modeUsed)
@@ -159,7 +186,7 @@ namespace
             modeUsed = "static";
             return true;
         }
-        if(options.mode == "auto")
+        if(options.mode == "auto" && canLaunchNative(options.file))
         {
             modeUsed = "suspended";
             return openSuspended(options.file);
@@ -477,6 +504,7 @@ static int runScriptCommand(int argc, const char* const* argv)
     String file;
     String script;
     String out;
+    bool readOnly = false;
     for(int i = 0; i < argc; i++)
     {
         String arg = argv[i];
@@ -512,9 +540,11 @@ static int runScriptCommand(int argc, const char* const* argv)
                 return 3;
             }
         }
+        else if(arg == "--read-only")
+            readOnly = true;
         else if(arg == "--help" || arg == "-h")
         {
-            puts("Usage: x64dbg-headless script --db <path> --script <file> [--file <path>] [--out report.json]");
+            puts("Usage: x64dbg-headless script --db <path> --script <file> [--file <path>] [--out report.json] [--read-only]");
             return 0;
         }
         else
@@ -551,10 +581,22 @@ static int runScriptCommand(int argc, const char* const* argv)
         puts(error.c_str());
         return 3;
     }
+    // Same state as export: blocks and edges exist only after cfanal runs.
+    if(!refreshMappedAnalysis())
+    {
+        puts("Analysis failed.");
+        return 1;
+    }
     if(!runScriptLines(script, error))
     {
         puts(error.c_str());
         return 2;
+    }
+    // Like analyzeHeadless -process, changes are saved unless --read-only.
+    if(!readOnly && !DbSave(DbLoadSaveType::All, db.c_str(), true))
+    {
+        puts("Failed to write the database.");
+        return 1;
     }
     if(!out.empty() && !AnalysisExportWrite(out.c_str(), "static"))
         return 1;
@@ -564,6 +606,8 @@ static int runScriptCommand(int argc, const char* const* argv)
 
 int RunAnalyzeCommand(int argc, const char* const* argv)
 {
+    // export and script reopen the image from the path and base saved here.
+    DbSetSaveImageIdentity(true);
     if(argc < 1)
     {
         puts("Usage: x64dbg-headless analyze|export|script ...");

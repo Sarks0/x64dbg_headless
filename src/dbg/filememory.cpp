@@ -237,6 +237,13 @@ namespace
             return false;
         }
         mBase = baseOverride ? baseOverride : preferred;
+        // read/query compare against mBase + SizeOfImage; that end must not wrap.
+        if(mBase + sizeOfImage < mBase)
+        {
+            error = "The image does not fit at that base.";
+            mBase = 0;
+            return false;
+        }
         mEntry = mBase + (duint)nt->OptionalHeader.AddressOfEntryPoint;
         mImage.assign(sizeOfImage, 0);
 

@@ -45,6 +45,12 @@ duint dbhash = 0;
 \brief Path of the current program database. UTF-8 encoding.
 */
 char dbpath[deflen];
+static bool dbSaveImageIdentity = false;
+
+void DbSetSaveImageIdentity(bool enabled)
+{
+    dbSaveImageIdentity = enabled;
+}
 
 bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
 {
@@ -125,10 +131,14 @@ bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             json_object_set_new(root, "hash", json_hex(dbhash));
         }
 
+        // Image identity for headless export/script reopen. A GUI session does not
+        // write it: it would put an absolute path in a .dd that users share, and
+        // hash the whole file on every save.
         char sha256[65] = "";
         char modulePath[MAX_PATH] = "";
         duint imageBase = 0;
-        if(duint base = dbgdebuggedbase())
+        duint base = dbSaveImageIdentity ? dbgdebuggedbase() : 0;
+        if(base)
         {
             imageBase = base;
             SHARED_ACQUIRE(LockModules);
