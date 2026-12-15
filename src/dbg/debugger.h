@@ -81,6 +81,10 @@ void dbginit();
 void dbgstop();
 duint dbgdebuggedbase();
 void dbgsetdebuggedbase(duint base);
+// headless run assigns the new process to a kill-on-close job. The hook runs
+// on the CreateProcess handle, before DebugLoop continues the process.
+void dbgsetprocesscontain(bool (*contain)(HANDLE process));
+bool dbgprocesscontainfailed();
 duint dbggettimewastedcounter();
 bool dbgisrunning();
 bool dbgisdebugging();

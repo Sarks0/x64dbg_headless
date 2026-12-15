@@ -3085,6 +3085,20 @@ bool dbggetcmdline(char** cmd_line, cmdline_error_t* cmd_line_error, HANDLE hPro
     return true;
 }
 
+static bool (*gContainProcess)(HANDLE process) = nullptr;
+static bool gContainFailed = false;
+
+void dbgsetprocesscontain(bool (*contain)(HANDLE process))
+{
+    gContainProcess = contain;
+    gContainFailed = false;
+}
+
+bool dbgprocesscontainfailed()
+{
+    return gContainFailed;
+}
+
 static DWORD WINAPI scriptThread(void* data)
 {
     CBPLUGINSCRIPT cbScript = (CBPLUGINSCRIPT)data;
@@ -3236,6 +3250,19 @@ static void debugLoopFunction(INIT_STRUCT* init)
             return;
         }
         fdProcessInfo = processInfo;
+
+        // DEBUG_PROCESS has not been continued yet, so the loader has not run
+        // static-import DllMain. Assign the job now or those DllMains can
+        // CreateProcess children that teardown will not kill.
+        if(gContainProcess && !gContainProcess(processInfo->hProcess))
+        {
+            gContainFailed = true;
+            TerminateProcess(processInfo->hProcess, 1);
+            CloseHandle(processInfo->hProcess);
+            CloseHandle(processInfo->hThread);
+            fdProcessInfo->hProcess = fdProcessInfo->hThread = nullptr;
+            return;
+        }
 
         //check for WOW64
         BOOL wow64 = false, mewow64 = false;

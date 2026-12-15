@@ -74,7 +74,7 @@ Checked here: `src/headless/tests/json_test.cpp` passes under GCC with AddressSa
 
 ## D2 — implemented, not yet run on Windows
 
-`headless.exe run --file <sample>` launches the sample at the system breakpoint, contains its process tree in a job object, runs an optional pre-script, lets the sample run to exit or `--timeout`, runs an optional post-script on a timeout, and writes a `x64dbg-headless/run-1` report with the event log (`--out`). It exits with 0 when the sample exited, 4 on a timeout, 5 if the process was lost, 2 on a script failure, and 3 when it cannot start. Details are in the "What D2 implements" part of `docs/developers/headless-engine.md`.
+`headless.exe run --file <sample>` launches the sample at the system breakpoint. The process is assigned to a kill-on-close job on the `CreateProcess` handle, before the debug loop continues it, so static-import `DllMain` cannot spawn children outside the job. It runs an optional pre-script, lets the sample run to exit or `--timeout`, runs an optional post-script on a timeout, and writes a `x64dbg-headless/run-1` report with the event log (`--out`). It exits with 0 when the sample exited, 4 on a timeout, 5 if the process was lost, 2 on a script failure, and 3 when it cannot start. Details are in the "What D2 implements" part of `docs/developers/headless-engine.md`.
 
 Checked here: `src/dbg/tests/runpolicy_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer; `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 in C++14 mode. Not checked: an MSVC build and `src/headless/tests/run_smoke.py` against a real `headless.exe`.
 

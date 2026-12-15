@@ -132,10 +132,14 @@ namespace
         DWORD started = GetTickCount();
         while(!bIsDebugging)
         {
+            if(dbgprocesscontainfailed())
+                return false;
             if(GetTickCount() - started > 10000)
                 return false;
             Sleep(10);
         }
+        if(dbgprocesscontainfailed())
+            return false;
         while(dbgisrunning())
         {
             if(GetTickCount() - started > 30000)
@@ -156,7 +160,7 @@ namespace
         auto command = StringUtils::sprintf("init \"%s\"", escapeArg(file).c_str());
         if(!arguments.empty())
             command += StringUtils::sprintf(", \"%s\"", escapeArg(arguments).c_str());
-        bool ok = cmddirectexec(command.c_str()) && waitUntilPaused();
+        bool ok = cmddirectexec(command.c_str()) && waitUntilPaused() && !dbgprocesscontainfailed();
         if(hadSetting)
             BridgeSettingSetUint("Events", "SystemBreakpoint", previous);
         return ok;

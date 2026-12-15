@@ -502,7 +502,7 @@ namespace
             close();
         }
 
-        bool contain(HANDLE process, String & error)
+        bool create(String & error)
         {
             mJob = CreateJobObjectW(nullptr, nullptr);
             if(!mJob)
@@ -518,12 +518,22 @@ namespace
                 error = "Could not configure the job object.";
                 return false;
             }
-            if(!process || !AssignProcessToJobObject(mJob, process))
+            return true;
+        }
+
+        bool assign(HANDLE process, String & error)
+        {
+            if(!mJob || !process || !AssignProcessToJobObject(mJob, process))
             {
                 error = "Could not place the process in a job object, so its child processes could not be contained.";
                 return false;
             }
             return true;
+        }
+
+        bool contain(HANDLE process, String & error)
+        {
+            return create(error) && assign(process, error);
         }
 
         // Processes still alive in the job, other than the sample itself.
@@ -574,6 +584,14 @@ namespace
     private:
         HANDLE mJob = nullptr;
     };
+
+    ProcessJob* gActiveJob = nullptr;
+    String gContainError;
+
+    bool containNewProcess(HANDLE process)
+    {
+        return gActiveJob && gActiveJob->assign(process, gContainError);
+    }
 
     bool writeJsonFile(const String & path, JSON root)
     {
@@ -899,28 +917,38 @@ int RunDynamicCommand(int argc, const char* const* argv)
         guard.temporaryDb = database;
     DbSetPathOverride(database.c_str());
 
+    if(!guard.job.create(error))
+    {
+        puts(error.c_str());
+        return 3;
+    }
+    // The watchdog can kill the tree from launch on.
+    watchdog.watchJob(guard.job.handle());
+    gContainError.clear();
+    gActiveJob = &guard.job;
+    dbgsetprocesscontain(containNewProcess);
+
     startRecording();
     guard.recording = true;
     ULONGLONG started = GetTickCount64();
 
     if(options.hide)
         DynamicHide::PrepareEnvironment();
-    bool launched = HeadlessBatch::OpenSuspended(options.file, options.arguments) && fdProcessInfo && fdProcessInfo->hProcess;
+    bool launched = HeadlessBatch::OpenSuspended(options.file, options.arguments) && !dbgprocesscontainfailed() && fdProcessInfo && fdProcessInfo->hProcess;
     if(options.hide)
         DynamicHide::RestoreEnvironment();
+    dbgsetprocesscontain(nullptr);
+    gActiveJob = nullptr;
     if(!launched)
     {
-        puts("Failed to start the process at the system breakpoint.");
+        if(!gContainError.empty())
+            puts(gContainError.c_str());
+        else
+            puts("Failed to start the process at the system breakpoint.");
         return 3;
     }
-    // Contain the tree before any of the sample's code runs.
+    // The process was placed in the job before DebugLoop continued it.
     DWORD samplePid = fdProcessInfo->dwProcessId;
-    if(!guard.job.contain(fdProcessInfo->hProcess, error))
-    {
-        puts(error.c_str());
-        return 3;
-    }
-    watchdog.watchJob(guard.job.handle());
     // Before the pre-script, so the sample's first instruction already sees
     // the hidden state.
     if(options.hide)
