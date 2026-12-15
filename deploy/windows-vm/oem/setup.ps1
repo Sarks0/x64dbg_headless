@@ -28,7 +28,10 @@ New-NetFirewallRule -DisplayName "x64dbg headless serve" -Direction Inbound -Pro
 
 # The unattended install logs this user on automatically; serve runs in that
 # interactive session, elevated, so GUI samples and elevated samples behave.
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$secrets\start-serve.ps1`""
+# stage.sh --power-off-on-exit: reset mode (compose.reset.yaml).
+$serveArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$secrets\start-serve.ps1`""
+if (Test-Path (Join-Path $oem "power-off-on-exit")) { $serveArgs += " -PowerOffOnExit" }
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $serveArgs
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 $principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Administrators" -RunLevel Highest

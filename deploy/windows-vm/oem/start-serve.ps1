@@ -1,5 +1,9 @@
 # Starts "headless serve" on this VM's own IPv4 address (serve refuses
 # wildcard addresses). Retries until the network is up; exits with serve.
+# -PowerOffOnExit: power the VM off once serve stops (a client's shutdown, or
+# serve killed), so the container restarts from the golden disk
+# (compose.reset.yaml). A serve that fails at start leaves the VM up.
+param([switch]$PowerOffOnExit)
 $ErrorActionPreference = "Stop"
 $exe = "C:\Tools\x64dbg\x64\headless.exe"
 $secrets = "C:\ProgramData\x64dbg-headless"
@@ -14,6 +18,11 @@ for ($i = 0; $i -lt 120 -and -not $address; $i++) {
 }
 if (-not $address) { throw "no IPv4 address" }
 
+$started = Get-Date
 & $exe serve --name default --listen "tcp:${address}:$port" --listen pipe:x64dbg-headless --allow-remote `
     --token-file "$secrets\token.txt" --workdir C:\HeadlessWork --log "$secrets\serve.log" --no-plugins
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+if ($PowerOffOnExit -and ($code -eq 0 -or ((Get-Date) - $started).TotalSeconds -ge 30)) {
+    Stop-Computer -Force
+}
+exit $code

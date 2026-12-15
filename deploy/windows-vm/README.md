@@ -68,11 +68,24 @@ scripts/snapshot.sh reset    # between samples: stop, restore storage/, start
 
 The restore copies `storage/` back from `golden/`, using `--reflink` where the file system supports it (btrfs, XFS). The VM boots again afterwards, so allow for the boot time. Faster resets (QEMU snapshots, or a qcow2 overlay per run) depend on the image's internals; see its documentation.
 
+### Reset mode
+
+`snapshot.sh reset` needs the Docker CLI on the host. In reset mode the VM resets itself instead, so a client with no access to Docker (a gateway container, say) gets a clean VM for every session:
+
+1. Stage with `scripts/stage.sh --power-off-on-exit /path/to/bin`. The logon task then runs `start-serve.ps1 -PowerOffOnExit`, which powers Windows off when serve stops: after a client's `shutdown`, or when a sample kills serve. A serve that fails within 30 seconds of starting leaves the VM up, so a broken image does not loop.
+2. Install and provision as above. Save `golden/` with `scripts/snapshot.sh save` while the work directory is still empty, before any client has used the VM. A client that leaves its own files in the work directory to check the reset would otherwise find them in every restored VM.
+3. Start with `docker compose -f compose.yaml -f compose.reset.yaml up -d`.
+
+At every container start, `scripts/restore-entry.sh` copies `golden/` into `storage/` and then runs the image's own entry point. When Windows powers off, QEMU exits, the container exits, and `restart: always` starts it again from the golden disk. A client ends a session with `shutdown` and reconnects once the VM has booted (a minute or more, plus the copy).
+
+What reset mode does not cover: a sample that stops the VM from powering off keeps it running, dirty. A client should check for itself that the VM was reset, for example with a file it writes after connecting and expects to be gone the next time.
+
 ## Things to verify on your host
 
-These come from the image's README (checked December 2026) and have not been run from this repository:
+These come from the image's README and source (checked December 2026) and have not been run from this repository:
 
-- **Ports.** The README maps ports such as 3389 and 8006 explicitly, but does not say which ports reach the VM. `compose.yaml` exposes 7700 on the `analysis` network. If the gateway cannot connect, look at the image's networking documentation (`docs/`, and the `USER_PORTS` setting if your version has it), or give the VM its own address with macvlan and `DHCP: "Y"`.
+- **Ports.** In its default NAT mode the image forwards every TCP and UDP port of the container to the VM, except ports the container itself owns such as 8006 (`src/network.sh` of qemus/qemu, read December 2026). So 7700 on the `analysis` network reaches serve in the VM. If it does not on your version, give the VM its own address with macvlan and `DHCP: "Y"`.
+- **Power-off.** With the image's default settings, QEMU exits when Windows powers off and the container exits with it (`src/entry.sh`), which reset mode relies on.
 - **The `/oem` step.** The README says `/oem` is copied to `C:\OEM` and `install.bat` runs in the final install step. `C:\OEM\setup.log` shows the result.
 - **Autologon.** The serve task runs at logon, so the unattended install must log the user on automatically, which the image does by default. Without a logon, nothing listens.
 - **Pin the image.** Pin it by digest once a version works.
