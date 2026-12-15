@@ -15,10 +15,11 @@ import sys
 import threading
 import time
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from x64dbg_headless import Client, ConnectionClosed, ProtocolError  # noqa: E402
+from x64dbg_headless.client import Client, ConnectionClosed, ProtocolError, contained_download_path  # noqa: E402
 
 TOKEN = "0123456789abcdef-token"
 
@@ -186,6 +187,18 @@ class ClientTests(unittest.TestCase):
         time.sleep(0.1)
         with self.connect() as again:
             self.assertEqual(again.ping()["arch"], "x64")
+
+    def test_download_paths_stay_inside_the_directory(self):
+        base = Path("/tmp/x64dbg-download-test").resolve()
+        base.mkdir(parents=True, exist_ok=True)
+        run_dir = contained_download_path(base, "run-1")
+        self.assertEqual(run_dir.parent, base)
+        nested = contained_download_path(run_dir, "dumps/a.bin")
+        self.assertEqual(nested.parent.parent, run_dir)
+        for bad in ("../outside", "/etc/passwd", "C:/Windows/note.txt", "dumps/../../etc/passwd", "..", ""):
+            with self.assertRaises(ValueError):
+                contained_download_path(base, bad)
+        self.assertNotEqual(contained_download_path(base, "nested/run").parent, base)
 
     def test_closed_connection_fails_pending(self):
         client = self.connect()

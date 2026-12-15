@@ -57,6 +57,29 @@ class _Stream:
         self.close = close
 
 
+def contained_download_path(root: Path, relative: str) -> Path:
+    """A path under root. Server-supplied names cannot be absolute or contain '..'."""
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("refusing an empty download path")
+    normalized = relative.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        raise ValueError("refusing an absolute download path: " + relative)
+    parts = []
+    for part in normalized.split("/"):
+        if part in ("", "."):
+            continue
+        if part == ".." or "\x00" in part:
+            raise ValueError("refusing a download path that leaves the destination: " + relative)
+        parts.append(part)
+    if not parts:
+        raise ValueError("refusing an empty download path")
+    root_resolved = root.resolve()
+    destination = root_resolved.joinpath(*parts).resolve()
+    if os.path.commonpath([str(root_resolved), str(destination)]) != str(root_resolved):
+        raise ValueError("refusing a download path that leaves the destination: " + relative)
+    return destination
+
+
 class Client:
     def __init__(self, stream: _Stream, process: Optional[subprocess.Popen] = None):
         self._stream = stream
@@ -332,12 +355,23 @@ class Client:
         return self.request("list_files", {"path": remote_path})["entries"]
 
     def download_run(self, result: dict, local_dir: str) -> Path:
-        """Copy every file of a finished run into local_dir/<run_id>."""
-        target = Path(local_dir) / result["run_id"]
+        """Copy every file of a finished run into local_dir/<run_id>.
+
+        run_id and each file path must stay inside that directory. A path from
+        the server that is absolute or contains ".." is refused before any
+        directory is created.
+        """
+        root = Path(local_dir).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        target = contained_download_path(root, str(result.get("run_id", "")))
+        if target.parent != root:
+            raise ValueError("run_id must be a single path segment")
         for item in result.get("files", []):
-            destination = target / item["path"]
+            relative = str(item.get("path", ""))
+            destination = contained_download_path(target, relative)
+            data = self.get_file(str(result.get("run_dir", "")).replace("\\", "/") + "/" + relative.replace("\\", "/"))
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(self.get_file(result["run_dir"] + "/" + item["path"]))
+            destination.write_bytes(data)
         return target
 
     # Runs (serve --workdir)
