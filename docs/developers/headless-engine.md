@@ -387,7 +387,26 @@ D3. Collection: module and region dumps, API tracing, and a live analysis export
 
 D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop. Implemented for `run` (timing is not hidden); not yet run on Windows.
 
-D5. TCP and named-pipe transports for `--serve`, a small client library, and one container image built for the chosen environment.
+D5. `headless serve`: TCP and named-pipe transports, plugins hosted with no GUI, file transfer and runs over the protocol, a Python client library, an installer for a bare Windows machine, and a recipe for a Windows VM in a Linux container. Implemented; see `headless-serve.md`.
+
+
+### What D5 implements
+
+Two deployments, chosen with the user:
+
+- a bare Windows VM, where binary-mcp drives x64dbg through its Obsidian plugin;
+- DECODA's Docker platform, whose session containers are Linux on runc or gVisor and cannot run Windows code.
+
+Both use `headless serve`, documented in `headless-serve.md`:
+
+- **Background mode:** serve does not depend on standard input. It loads plugins, logs to a file, and stops on `serve --stop`, the protocol's `shutdown`, or a console control event.
+- **Transports:** TCP and named pipes, one client at a time, with an optional token. Listen policy: no wildcard addresses; anything that is not loopback needs a token and `--allow-remote`.
+- **Files and runs:** with `--workdir`, `put_file`, `get_file` and `list_files` move samples and results. `run` starts `headless run` in a child process inside a kill-on-close job and answers with its report and file list.
+- **Plugin compatibility:** GUI requests that plugins make get sensible answers: menu ids, the reference view as a table, "no" to prompts. The `references` method reads the reference view.
+- **Batch commands skip plugins** unless given `--load-plugins`, so a run does not start a second copy of a plugin's listener.
+- **Packaging:** `clients/python`, `deploy/windows/install-headless.ps1` (bare machine, optional logon task), and `deploy/windows-vm` (dockur/windows compose file, unattended setup, snapshot reset).
+
+The Windows-VM slot behind DECODA's sandbox gateway is not built here. That is a change to DECODA's architecture and is left to that project.
 
 ## Risks
 

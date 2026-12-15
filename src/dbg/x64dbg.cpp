@@ -751,6 +751,9 @@ public:
 
 static bool gRunAnalyze = false;
 static std::vector<String> gAnalyzeArgs;
+// Batch commands skip plugins unless asked (--load-plugins): a plugin that
+// owns a port or pipe, such as an MCP bridge, belongs to the serving instance.
+static bool gLoadPlugins = true;
 
 static const char* parseCommandlineArguments(CommandlineArguments & args)
 {
@@ -767,9 +770,28 @@ static const char* parseCommandlineArguments(CommandlineArguments & args)
     if(argc >= 2 && (_stricmp(argvA[1], "analyze") == 0 || _stricmp(argvA[1], "export") == 0 || _stricmp(argvA[1], "script") == 0 || _stricmp(argvA[1], "run") == 0))
     {
         gRunAnalyze = true;
+        gLoadPlugins = false;
         gAnalyzeArgs.clear();
         for(int i = 1; i < argc; i++)
+        {
+            if(i > 1 && strcmp(argvA[i], "--load-plugins") == 0 && strcmp(argvA[i - 1], "--args") != 0)
+            {
+                gLoadPlugins = true;
+                continue;
+            }
             gAnalyzeArgs.push_back(argvA[i]);
+        }
+        return nullptr;
+    }
+
+    // "serve" belongs to the headless host, which has checked its options.
+    if(argc >= 2 && _stricmp(argvA[1], "serve") == 0)
+    {
+        for(int i = 2; i < argc; i++)
+        {
+            if(strcmp(argvA[i], "--no-plugins") == 0)
+                gLoadPlugins = false;
+        }
         return nullptr;
     }
 
@@ -988,6 +1010,8 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit(bool blocking)
     bIsStopped = false;
     if(args.testing)
         dputs(QT_TRANSLATE_NOOP("DBG", "Testing mode enabled, skipping default plugin autoload..."));
+    else if(!gLoadPlugins)
+        dputs(QT_TRANSLATE_NOOP("DBG", "Skipping plugin autoload (batch command without --load-plugins, or serve --no-plugins)..."));
     else
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Loading plugins..."));

@@ -265,6 +265,8 @@ sources = [
 ]
 link-libraries = [
     "::bridge",
+    "ws2_32",
+    "advapi32",
 ]
 msvc.link-options = [
     "/LARGEADDRESSAWARE",

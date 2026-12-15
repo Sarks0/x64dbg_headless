@@ -1131,10 +1131,16 @@ set(headless_SOURCES
 	"src/headless/json.h"
 	"src/headless/jsonprotocol.cpp"
 	"src/headless/jsonprotocol.h"
+	"src/headless/servecore.cpp"
+	"src/headless/servecore.h"
+	"src/headless/serverun.cpp"
+	"src/headless/serverun.h"
 	"src/headless/signaturecheck.cpp"
 	"src/headless/stringutils.cpp"
 	"src/headless/stringutils.h"
 	"src/headless/tostring.h"
+	"src/headless/transport.cpp"
+	"src/headless/transport.h"
 )
 
 add_executable(headless)
@@ -1148,6 +1154,8 @@ endif()
 
 target_link_libraries(headless PRIVATE
 	bridge
+	ws2_32
+	advapi32
 )
 
 if(MSVC) # msvc

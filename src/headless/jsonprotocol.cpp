@@ -1,13 +1,18 @@
 #include "jsonprotocol.h"
 
 #include "json.h"
+#include "serverun.h"
 #include "stringutils.h"
+#include "transport.h"
 #include "../dbg/_plugins.h"
 
+#include <cctype>
+#include <cstdint>
 #include <fcntl.h>
 #include <io.h>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,42 +40,60 @@ namespace JsonProtocol
         // small sequential handles; this value does not collide with them.
         const int CallbackHandle = 0x48444C53;
 
-        HANDLE gIn = INVALID_HANDLE_VALUE;
-        HANDLE gOut = INVALID_HANDLE_VALUE;
+        typedef std::shared_ptr<Transport::Connection> ConnectionPtr;
+
         std::atomic<bool> gActive{ false };
         bool gStopped = false; // guarded by gWriteLock
         std::mutex gWriteLock;
+        // Where events go: stdout with -json; the authenticated client in serve.
+        std::mutex gEventLock;
+        ConnectionPtr gEvents;
+        ConnectionPtr gStdio;
+
+        // serve
+        bool gServe = false;
+        ServeConfig gConfig;
+        std::vector<std::unique_ptr<Transport::Listener>> gListeners;
+        std::vector<std::thread> gThreads; // accept and session threads
+        std::mutex gThreadLock;
+        std::mutex gClientLock;
+        ConnectionPtr gClient; // the one client being served
+        std::atomic<bool> gServing{ false };
+        ServeRun::Manager gRuns;
+        Serve::ReferenceTable gReferences;
+
+        void (*gNoticeSink)(const char* kind, const char* text) = nullptr;
+
+        const uint64_t MaxFileChunk = 768 * 1024;
+        const uint64_t MaxPutFileSize = 1024ull * 1024 * 1024;
+        const int MaxHelloFailures = 3;
 
         // Log text produced while a cmd request runs is returned in its response.
         // Everything else is a log event.
         std::mutex gCaptureLock;
         std::string* gCapture = nullptr;
 
-        void writeLine(const std::string & json)
+        void writeLine(const ConnectionPtr & connection, const std::string & json)
         {
-            if(!gActive)
+            if(!gActive || !connection)
                 return;
             std::lock_guard<std::mutex> lock(gWriteLock);
             if(gStopped)
                 return;
             std::string line = json;
             line.push_back('\n');
-            const char* data = line.data();
-            size_t left = line.size();
-            while(left)
-            {
-                DWORD written = 0;
-                DWORD chunk = left > 0x100000 ? 0x100000 : (DWORD)left;
-                if(!WriteFile(gOut, data, chunk, &written, nullptr) || written == 0)
-                    return; // the client is gone; the reader sees end of input
-                data += written;
-                left -= written;
-            }
+            connection->write(line.data(), line.size()); // a failed write closes it
+        }
+
+        ConnectionPtr eventConnection()
+        {
+            std::lock_guard<std::mutex> lock(gEventLock);
+            return gEvents;
         }
 
         void emit(const char* name, const std::string & members = "{}")
         {
-            writeLine(Json::Event(name, members));
+            writeLine(eventConnection(), Json::Event(name, members));
         }
 
         struct Reply
@@ -99,12 +122,12 @@ namespace JsonProtocol
             return reply;
         }
 
-        void respond(const std::string & idJson, const Reply & reply)
+        void respond(const ConnectionPtr & connection, const std::string & idJson, const Reply & reply)
         {
             if(reply.ok)
-                writeLine(Json::Response(idJson, reply.result));
+                writeLine(connection, Json::Response(idJson, reply.result));
             else
-                writeLine(Json::ErrorResponse(idJson, reply.code, reply.message, reply.extra));
+                writeLine(connection, Json::ErrorResponse(idJson, reply.code, reply.message, reply.extra));
         }
 
         bool stringParam(const Json::Request & request, const char* key, std::string & out)
@@ -227,7 +250,7 @@ namespace JsonProtocol
 
         // wait blocks only its own thread, so the GUI thread keeps serving the
         // debug loop and later requests.
-        void waitThread(std::string idJson, uint64_t timeoutMs)
+        void waitThread(ConnectionPtr connection, std::string idJson, uint64_t timeoutMs)
         {
             ULONGLONG deadline = GetTickCount64() + timeoutMs;
             while(true)
@@ -235,12 +258,12 @@ namespace JsonProtocol
                 const char* state = sessionState();
                 if(strcmp(state, "running") != 0)
                 {
-                    respond(idJson, success(Json::ObjectWriter().str("state", state).done()));
+                    respond(connection, idJson, success(Json::ObjectWriter().str("state", state).done()));
                     return;
                 }
                 if(GetTickCount64() >= deadline)
                 {
-                    respond(idJson, failure("timeout", "the debuggee is still running", "\"state\":\"running\""));
+                    respond(connection, idJson, failure("timeout", "the debuggee is still running", "\"state\":\"running\""));
                     return;
                 }
                 Sleep(10);
@@ -443,43 +466,441 @@ namespace JsonProtocol
                 registerCallback(CallbackHandle, type, cbDebugEvent);
         }
 
-        // Returns false when the request ends the session.
-        bool handleLine(const std::string & line, const Enqueue & enqueue)
+        bool boolParam(const Json::Request & request, const char* key, bool defaultValue, bool & out)
         {
+            auto value = request.params.get(key);
+            if(!value)
+            {
+                out = defaultValue;
+                return true;
+            }
+            if(value->type != Json::Value::Bool)
+                return false;
+            out = value->boolean;
+            return true;
+        }
+
+        // Absent: 0 (the default). Present: an integer from min to max.
+        bool rangeParam(const Json::Request & request, const char* key, uint64_t min, uint64_t max, uint64_t & out, std::string & error)
+        {
+            auto value = request.params.get(key);
+            out = 0;
+            if(!value)
+                return true;
+            if(!Json::ToUint64(*value, out) || out < min || out > max)
+            {
+                error = std::string("params.") + key + " must be an integer from " + std::to_string(min) + " to " + std::to_string(max);
+                return false;
+            }
+            return true;
+        }
+
+        bool workPath(const std::string & relative, bool allowRoot, std::wstring & out, std::string & code, std::string & error)
+        {
+            if(gConfig.workDir.empty())
+            {
+                code = "no_workdir";
+                error = "file and run methods need serve --workdir";
+                return false;
+            }
+            if(relative.empty() && allowRoot)
+            {
+                out = gConfig.workDir;
+                return true;
+            }
+            std::string normalized;
+            if(!Serve::SafeRelativePath(relative, normalized, error))
+            {
+                code = "invalid_params";
+                return false;
+            }
+            out = gConfig.workDir + L"\\" + Utf8ToUtf16(normalized);
+            return true;
+        }
+
+        bool isAbsoluteWindowsPath(const std::string & path)
+        {
+            if(path.size() >= 3 && isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
+                return true;
+            return path.size() >= 2 && (path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/');
+        }
+
+        void createParents(const std::wstring & path)
+        {
+            for(size_t i = gConfig.workDir.size() + 1; i < path.size(); i++)
+            {
+                if(path[i] == L'\\')
+                    CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+            }
+        }
+
+        Reply doPutFile(const Json::Request & request)
+        {
+            std::string relative;
+            if(!stringParam(request, "path", relative))
+                return failure("invalid_params", "params.path must be a non-empty string");
+            auto data = request.params.get("data");
+            if(!data || !data->isString())
+                return failure("invalid_params", "params.data must be a base64 string");
+            uint64_t offset = 0;
+            if(!integerParam(request, "offset", 0, MaxPutFileSize, offset))
+                return failure("invalid_params", "params.offset must be an integer from 0 to 1073741824");
+            std::wstring path;
+            std::string code;
+            std::string error;
+            if(!workPath(relative, false, path, code, error))
+                return failure(code.c_str(), error);
+            std::string bytes;
+            if(!Serve::Base64Decode(data->text, bytes))
+                return failure("invalid_params", "params.data is not valid base64");
+            if(offset + bytes.size() > MaxPutFileSize)
+                return failure("too_large", "a file is limited to 1073741824 bytes");
+            createParents(path);
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, offset == 0 ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if(file == INVALID_HANDLE_VALUE)
+                return failure("io_error", "could not open the file for writing (error " + std::to_string(GetLastError()) + ")");
+            LARGE_INTEGER size = {};
+            GetFileSizeEx(file, &size);
+            if((uint64_t)size.QuadPart != offset)
+            {
+                CloseHandle(file);
+                return failure("invalid_params", "params.offset must be 0 (create) or the file's current size " + std::to_string(size.QuadPart) + " (append)",
+                               "\"size\":" + std::to_string(size.QuadPart));
+            }
+            LARGE_INTEGER end = {};
+            SetFilePointerEx(file, end, nullptr, FILE_END);
+            DWORD written = 0;
+            bool ok = bytes.empty() || (WriteFile(file, bytes.data(), (DWORD)bytes.size(), &written, nullptr) && written == bytes.size());
+            CloseHandle(file);
+            if(!ok)
+                return failure("io_error", "could not write the file");
+            return success(Json::ObjectWriter().str("path", relative).num("size", (int64_t)(offset + bytes.size())).done());
+        }
+
+        Reply doGetFile(const Json::Request & request)
+        {
+            std::string relative;
+            if(!stringParam(request, "path", relative))
+                return failure("invalid_params", "params.path must be a non-empty string");
+            uint64_t offset = 0;
+            uint64_t want = 0;
+            if(!integerParam(request, "offset", 0, UINT64_MAX >> 1, offset))
+                return failure("invalid_params", "params.offset must be a non-negative integer");
+            if(!integerParam(request, "size", MaxFileChunk, MaxFileChunk, want) || want == 0)
+                return failure("invalid_params", "params.size must be an integer from 1 to 786432");
+            std::wstring path;
+            std::string code;
+            std::string error;
+            if(!workPath(relative, false, path, code, error))
+                return failure(code.c_str(), error);
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if(file == INVALID_HANDLE_VALUE)
+                return failure("not_found", "could not open the file (error " + std::to_string(GetLastError()) + ")");
+            LARGE_INTEGER size = {};
+            GetFileSizeEx(file, &size);
+            std::string bytes;
+            if(offset < (uint64_t)size.QuadPart)
+            {
+                uint64_t left = (uint64_t)size.QuadPart - offset;
+                bytes.resize((size_t)(left < want ? left : want));
+                LARGE_INTEGER position;
+                position.QuadPart = (LONGLONG)offset;
+                DWORD read = 0;
+                if(!SetFilePointerEx(file, position, nullptr, FILE_BEGIN) || !ReadFile(file, &bytes[0], (DWORD)bytes.size(), &read, nullptr))
+                {
+                    CloseHandle(file);
+                    return failure("io_error", "could not read the file");
+                }
+                bytes.resize(read);
+            }
+            CloseHandle(file);
+            return success(Json::ObjectWriter()
+                           .str("path", relative)
+                           .num("offset", (int64_t)offset)
+                           .num("size", (int64_t)size.QuadPart)
+                           .boolean("eof", offset + bytes.size() >= (uint64_t)size.QuadPart)
+                           .str("data", Serve::Base64Encode(bytes))
+                           .done());
+        }
+
+        Reply doListFiles(const Json::Request & request)
+        {
+            std::string relative;
+            auto value = request.params.get("path");
+            if(value)
+            {
+                if(!value->isString())
+                    return failure("invalid_params", "params.path must be a string");
+                relative = value->text;
+            }
+            std::wstring path;
+            std::string code;
+            std::string error;
+            if(!workPath(relative, true, path, code, error))
+                return failure(code.c_str(), error);
+            WIN32_FIND_DATAW data;
+            HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+            if(find == INVALID_HANDLE_VALUE)
+                return failure("not_found", "no such directory");
+            Json::ArrayWriter entries;
+            size_t count = 0;
+            bool truncated = false;
+            do
+            {
+                std::wstring name = data.cFileName;
+                if(name == L"." || name == L"..")
+                    continue;
+                if(count++ >= 10000)
+                {
+                    truncated = true;
+                    break;
+                }
+                bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+                Json::ObjectWriter entry;
+                entry.str("name", Utf16ToUtf8(name)).str("type", directory ? "dir" : "file");
+                if(!directory)
+                    entry.num("size", (int64_t)size);
+                entries.raw(entry.done());
+            }
+            while(FindNextFileW(find, &data));
+            FindClose(find);
+            return success(Json::ObjectWriter().str("path", relative).raw("entries", entries.done()).boolean("truncated", truncated).done());
+        }
+
+        Reply doReferences(const Json::Request & request)
+        {
+            uint64_t offset = 0;
+            uint64_t limit = 0;
+            if(!integerParam(request, "offset", 0, 10000000, offset))
+                return failure("invalid_params", "params.offset must be an integer from 0 to 10000000");
+            if(!integerParam(request, "limit", 1000, 10000, limit) || limit == 0)
+                return failure("invalid_params", "params.limit must be an integer from 1 to 10000");
+            auto snapshot = gReferences.snapshot((size_t)offset, (size_t)limit);
+            Json::ArrayWriter columns;
+            for(const auto & column : snapshot.columns)
+                columns.str(column);
+            Json::ArrayWriter rows;
+            for(const auto & row : snapshot.rows)
+            {
+                Json::ArrayWriter cells;
+                for(const auto & cell : row)
+                    cells.str(cell);
+                rows.raw(cells.done());
+            }
+            return success(Json::ObjectWriter()
+                           .str("name", snapshot.name)
+                           .raw("columns", columns.done())
+                           .num("total", (int64_t)snapshot.totalRows)
+                           .num("offset", (int64_t)offset)
+                           .raw("rows", rows.done())
+                           .done());
+        }
+
+        bool parseRunRequest(const Json::Request & request, Serve::RunRequest & run, std::wstring & sample, std::string & code, std::string & error)
+        {
+            code = "invalid_params";
+            if(!stringParam(request, "file", run.file))
+            {
+                error = "params.file must be a non-empty string";
+                return false;
+            }
+            if(auto args = request.params.get("args"))
+            {
+                if(!args->isString())
+                {
+                    error = "params.args must be a string";
+                    return false;
+                }
+                run.arguments = args->text;
+            }
+            if(!rangeParam(request, "timeout", 1, 604800, run.timeoutSeconds, error) ||
+                    !rangeParam(request, "dump_limit", 1, 65536, run.dumpLimitMiB, error) ||
+                    !rangeParam(request, "trace_max_hits", 1, 1000000, run.traceMaxHits, error) ||
+                    !rangeParam(request, "watchdog", 10, 86400, run.watchdogSeconds, error))
+                return false;
+            if(!boolParam(request, "hide", false, run.hide) || !boolParam(request, "dump", false, run.dump) || !boolParam(request, "analysis", false, run.analysis))
+            {
+                error = "params.hide, params.dump and params.analysis must be true or false";
+                return false;
+            }
+            if(auto trace = request.params.get("trace_api"))
+            {
+                std::vector<const Json::Value*> items;
+                if(trace->isString())
+                    items.push_back(trace);
+                else if(trace->type == Json::Value::Array)
+                {
+                    for(const auto & item : trace->items)
+                        items.push_back(&item);
+                }
+                for(auto item : items)
+                {
+                    if(!item->isString() || item->text.empty() || item->text.find_first_of("\r\n") != std::string::npos)
+                    {
+                        error = "params.trace_api must be a string or an array of non-empty strings";
+                        return false;
+                    }
+                    run.traceApi.push_back(item->text);
+                }
+                if(items.empty() && !trace->isString())
+                {
+                    error = "params.trace_api must be a string or an array of non-empty strings";
+                    return false;
+                }
+            }
+            if(gConfig.workDir.empty())
+            {
+                code = "no_workdir";
+                error = "run needs serve --workdir";
+                return false;
+            }
+            if(isAbsoluteWindowsPath(run.file))
+                sample = Utf8ToUtf16(run.file);
+            else if(!workPath(run.file, false, sample, code, error))
+                return false;
+            DWORD attributes = GetFileAttributesW(sample.c_str());
+            if(attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+            {
+                code = "not_found";
+                error = "params.file is not an existing file";
+                return false;
+            }
+            return true;
+        }
+
+        std::string runResultJson(const ServeRun::Result & result)
+        {
+            return Json::ObjectWriter()
+                   .str("run_id", result.runId)
+                   .str("run_dir", result.runDir)
+                   .num("exit_code", (int64_t)result.exitCode)
+                   .boolean("cancelled", result.cancelled)
+                   .boolean("server_timeout", result.serverTimeout)
+                   .raw("report", result.reportJson)
+                   .raw("files", result.filesJson)
+                   .str("console_tail", result.consoleTail)
+                   .done();
+        }
+
+        struct Session
+        {
+            ConnectionPtr connection;
+            bool needAuth = false;
+            bool authenticated = false;
+            int helloFailures = 0;
+        };
+
+        enum LineResult
+        {
+            KeepReading,
+            EndConnection,
+            EndServer
+        };
+
+        void makeEventTarget(const ConnectionPtr & connection)
+        {
+            std::lock_guard<std::mutex> lock(gEventLock);
+            gEvents = connection;
+        }
+
+        LineResult handleHello(Session & session, const Json::Request & request)
+        {
+            if(!session.needAuth)
+            {
+                respond(session.connection, request.idJson, success(Json::ObjectWriter().str("auth", "none").done()));
+                return KeepReading;
+            }
+            std::string token;
+            auto value = request.params.get("token");
+            if(value && value->isString())
+                token = value->text;
+            if(!Serve::TokenEquals(gConfig.token, token))
+            {
+                session.helloFailures++;
+                respond(session.connection, request.idJson, failure("unauthorized", "wrong token"));
+                return session.helloFailures >= MaxHelloFailures ? EndConnection : KeepReading;
+            }
+            session.authenticated = true;
+            makeEventTarget(session.connection);
+            respond(session.connection, request.idJson, success(Json::ObjectWriter().str("auth", "token").done()));
+            return KeepReading;
+        }
+
+        LineResult handleLine(Session & session, const std::string & line, const Enqueue & enqueue)
+        {
+            const ConnectionPtr connection = session.connection;
             Json::Request request;
             std::string code;
             std::string message;
             if(!Json::ParseRequest(line, request, code, message))
             {
-                writeLine(Json::ErrorResponse(request.idJson, code, message));
-                return true;
+                writeLine(connection, Json::ErrorResponse(request.idJson, code, message));
+                return KeepReading;
             }
 
             const auto & method = request.method;
+            if(method == "hello")
+                return handleHello(session, request);
+            if(session.needAuth && !session.authenticated && method != "ping")
+            {
+                respond(connection, request.idJson, failure("unauthorized", "send hello with the token first"));
+                return KeepReading;
+            }
             if(method == "shutdown")
             {
                 // Answer after every earlier request has run; the caller then
                 // queues the shutdown behind this.
-                enqueue([request]()
+                enqueue([connection, request]()
                 {
-                    respond(request.idJson, success("{}"));
+                    respond(connection, request.idJson, success("{}"));
                 });
-                return false;
+                return EndServer;
             }
             if(method == "wait")
             {
                 uint64_t timeoutMs = 0;
                 if(!integerParam(request, "timeout_ms", DefaultWaitMs, MaxWaitMs, timeoutMs))
                 {
-                    respond(request.idJson, failure("invalid_params", "params.timeout_ms must be an integer from 0 to 86400000"));
-                    return true;
+                    respond(connection, request.idJson, failure("invalid_params", "params.timeout_ms must be an integer from 0 to 86400000"));
+                    return KeepReading;
                 }
                 // Start waiting only after earlier requests (such as "run") ran.
-                enqueue([request, timeoutMs]()
+                enqueue([connection, request, timeoutMs]()
                 {
-                    std::thread(waitThread, request.idJson, timeoutMs).detach();
+                    std::thread(waitThread, connection, request.idJson, timeoutMs).detach();
                 });
-                return true;
+                return KeepReading;
+            }
+            if(method == "run")
+            {
+                Serve::RunRequest run;
+                std::wstring sample;
+                if(!parseRunRequest(request, run, sample, code, message))
+                {
+                    respond(connection, request.idJson, failure(code.c_str(), message));
+                    return KeepReading;
+                }
+                std::string runId;
+                unsigned long pid = 0;
+                std::string idJson = request.idJson;
+                auto onFinished = [connection, idJson](const ServeRun::Result & result)
+                {
+                    emit("run_finished", Json::ObjectWriter().str("run_id", result.runId).num("exit_code", (int64_t)result.exitCode).boolean("cancelled", result.cancelled).done());
+                    respond(connection, idJson, success(runResultJson(result)));
+                };
+                if(!gRuns.start(run, sample, gConfig.workDir, onFinished, runId, pid, code, message))
+                {
+                    respond(connection, request.idJson, failure(code.c_str(), message));
+                    return KeepReading;
+                }
+                emit("run_started", Json::ObjectWriter().str("run_id", runId).str("run_dir", "runs/" + runId).num("pid", (int64_t)pid).done());
+                return KeepReading;
+            }
+            if(method == "run_cancel")
+            {
+                respond(connection, request.idJson, success(Json::ObjectWriter().boolean("cancelled", gRuns.cancel()).done()));
+                return KeepReading;
             }
 
             Reply(*handler)(const Json::Request &) = nullptr;
@@ -493,16 +914,24 @@ namespace JsonProtocol
                 handler = doReadMemory;
             else if(method == "ping")
                 handler = doPing;
+            else if(method == "references")
+                handler = doReferences;
+            else if(method == "put_file")
+                handler = doPutFile;
+            else if(method == "get_file")
+                handler = doGetFile;
+            else if(method == "list_files")
+                handler = doListFiles;
             if(!handler)
             {
-                respond(request.idJson, failure("unknown_method", "unknown method: " + method));
-                return true;
+                respond(connection, request.idJson, failure("unknown_method", "unknown method: " + method));
+                return KeepReading;
             }
-            enqueue([request, handler]()
+            enqueue([connection, request, handler]()
             {
-                respond(request.idJson, handler(request));
+                respond(connection, request.idJson, handler(request));
             });
-            return true;
+            return KeepReading;
         }
 
         bool isBlank(const std::string & line)
@@ -515,6 +944,57 @@ namespace JsonProtocol
             return true;
         }
 
+        // Read and dispatch lines until end of input, a request that ends the
+        // connection or the server, or stop() returning true.
+        LineResult readLines(Session & session, const Enqueue & enqueue, const std::function<bool()> & stop)
+        {
+            std::vector<char> chunk(0x10000);
+            std::string line;
+            bool discarding = false; // inside a line longer than MaxRequestLine
+            LineResult result = KeepReading;
+            auto finishLine = [&]()
+            {
+                if(discarding)
+                {
+                    discarding = false;
+                    writeLine(session.connection, Json::ErrorResponse("null", "request_too_large", "a request line is limited to 1048576 bytes"));
+                }
+                else if(!isBlank(line))
+                    result = handleLine(session, line, enqueue);
+                line.clear();
+            };
+            while(result == KeepReading && !stop())
+            {
+                size_t read = 0;
+                if(!session.connection->read(chunk.data(), chunk.size(), read))
+                {
+                    // End of input (or a cancelled read): the last unterminated line still counts.
+                    if(!line.empty() || discarding)
+                        finishLine();
+                    return result == EndServer ? EndServer : EndConnection;
+                }
+                for(size_t i = 0; i < read && result == KeepReading; i++)
+                {
+                    char ch = chunk[i];
+                    if(ch == '\n')
+                    {
+                        finishLine();
+                        continue;
+                    }
+                    if(discarding)
+                        continue;
+                    if(line.size() >= MaxRequestLine)
+                    {
+                        discarding = true;
+                        line.clear();
+                        continue;
+                    }
+                    line.push_back(ch);
+                }
+            }
+            return result == KeepReading ? EndConnection : result;
+        }
+
         bool redirectCrtHandle(int fd, HANDLE handle, int flags)
         {
             int newFd = _open_osfhandle((intptr_t)handle, flags);
@@ -523,6 +1003,74 @@ namespace JsonProtocol
             bool ok = _dup2(newFd, fd) == 0;
             _close(newFd); // also closes handle; fd keeps its own duplicate
             return ok;
+        }
+
+        std::string readyEvent(bool serve, bool needAuth)
+        {
+            Json::ObjectWriter w;
+            w.str("protocol", ProtocolName).str("arch", ARCH_NAME).num("pid", GetCurrentProcessId());
+            if(serve)
+                w.str("auth", needAuth ? "token" : "none").boolean("serve", true).boolean("workdir", !gConfig.workDir.empty());
+            return Json::Event("ready", w.done());
+        }
+
+        std::atomic<int> gSessions{ 0 };
+
+        void sessionThread(ConnectionPtr connection, Enqueue enqueue, std::function<void()> requestShutdown)
+        {
+            Session session;
+            session.connection = connection;
+            session.needAuth = !gConfig.token.empty();
+            if(!session.needAuth)
+                makeEventTarget(connection);
+            writeLine(connection, readyEvent(true, session.needAuth));
+            OnNotice("client", ("connected: " + connection->peer()).c_str());
+            LineResult result = readLines(session, enqueue, []()
+            {
+                return !gServing.load();
+            });
+            {
+                std::lock_guard<std::mutex> lock(gEventLock);
+                if(gEvents == connection)
+                    gEvents = nullptr;
+            }
+            {
+                std::lock_guard<std::mutex> lock(gClientLock);
+                if(gClient == connection)
+                    gClient = nullptr;
+            }
+            connection->close();
+            OnNotice("client", ("disconnected: " + connection->peer()).c_str());
+            if(result == EndServer)
+                requestShutdown();
+            gSessions--;
+        }
+
+        void acceptThread(Transport::Listener* listener, Enqueue enqueue, std::function<void()> requestShutdown)
+        {
+            while(gServing)
+            {
+                std::string error;
+                auto connection = listener->accept(error);
+                if(!error.empty() && gServing)
+                    OnNotice("error", (listener->describe() + ": " + error).c_str());
+                if(!connection)
+                {
+                    if(gServing)
+                        OnNotice("error", (listener->describe() + ": stopped accepting clients").c_str());
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(gClientLock);
+                if(gClient || !gServing)
+                {
+                    writeLine(connection, Json::ErrorResponse("null", "busy", "another client is connected; one client at a time"));
+                    connection->close();
+                    continue;
+                }
+                gClient = connection;
+                gSessions++;
+                std::thread(sessionThread, connection, enqueue, requestShutdown).detach();
+            }
         }
     }
 
@@ -534,14 +1082,16 @@ namespace JsonProtocol
         if(in == nullptr || in == INVALID_HANDLE_VALUE || out == nullptr || out == INVALID_HANDLE_VALUE)
             return false;
         // Non-inheritable copies: a debuggee never receives the protocol pipes.
-        if(!DuplicateHandle(process, in, process, &gIn, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        HANDLE protocolIn = INVALID_HANDLE_VALUE;
+        HANDLE protocolOut = INVALID_HANDLE_VALUE;
+        if(!DuplicateHandle(process, in, process, &protocolIn, 0, FALSE, DUPLICATE_SAME_ACCESS))
             return false;
-        if(!DuplicateHandle(process, out, process, &gOut, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        if(!DuplicateHandle(process, out, process, &protocolOut, 0, FALSE, DUPLICATE_SAME_ACCESS))
         {
-            CloseHandle(gIn);
-            gIn = INVALID_HANDLE_VALUE;
+            CloseHandle(protocolIn);
             return false;
         }
+        gStdio = Transport::FromHandles(protocolIn, protocolOut, "stdio");
 
         fflush(stdout);
         // Standard output now goes where standard error goes (or nowhere), and
@@ -581,56 +1131,82 @@ namespace JsonProtocol
     void Ready()
     {
         registerDebugEvents();
-        emit("ready", Json::ObjectWriter().str("protocol", ProtocolName).str("arch", ARCH_NAME).num("pid", GetCurrentProcessId()).done());
+        makeEventTarget(gStdio);
+        writeLine(gStdio, readyEvent(false, false));
     }
 
     void ReadLoop(const Enqueue & enqueue, const std::function<void()> & requestShutdown, const std::atomic<bool> & shutdownRequested)
     {
-        std::vector<char> chunk(0x10000);
-        std::string line;
-        bool discarding = false; // inside a line longer than MaxRequestLine
-        bool running = true;
-        auto finishLine = [&]()
+        Session session;
+        session.connection = gStdio;
+        readLines(session, enqueue, [&shutdownRequested]()
         {
-            if(discarding)
-            {
-                discarding = false;
-                writeLine(Json::ErrorResponse("null", "request_too_large", "a request line is limited to 1048576 bytes"));
-            }
-            else if(!isBlank(line))
-                running = handleLine(line, enqueue);
-            line.clear();
-        };
-        while(running && !shutdownRequested.load())
-        {
-            DWORD read = 0;
-            if(!ReadFile(gIn, chunk.data(), (DWORD)chunk.size(), &read, nullptr) || read == 0)
-            {
-                // End of input (or a cancelled read): the last unterminated line still counts.
-                if(!line.empty() || discarding)
-                    finishLine();
-                break;
-            }
-            for(DWORD i = 0; i < read && running; i++)
-            {
-                char ch = chunk[i];
-                if(ch == '\n')
-                {
-                    finishLine();
-                    continue;
-                }
-                if(discarding)
-                    continue;
-                if(line.size() >= MaxRequestLine)
-                {
-                    discarding = true;
-                    line.clear();
-                    continue;
-                }
-                line.push_back(ch);
-            }
-        }
+            return shutdownRequested.load();
+        });
         requestShutdown();
+    }
+
+    bool OpenListeners(const ServeConfig & config, std::string & error)
+    {
+        gConfig = config;
+        gServe = true;
+        gActive = true;
+        bool sockets = false;
+        for(const auto & endpoint : config.listen)
+        {
+            if(endpoint.kind == Serve::Endpoint::Tcp && !sockets)
+            {
+                if(!Transport::StartSockets(error))
+                    return false;
+                sockets = true;
+            }
+            auto listener = Transport::Listen(endpoint, error);
+            if(!listener)
+                return false;
+            gListeners.push_back(std::move(listener));
+        }
+        return true;
+    }
+
+    void StartServing(const Enqueue & enqueue, const std::function<void()> & requestShutdown)
+    {
+        registerDebugEvents();
+        gServing = true;
+        std::lock_guard<std::mutex> lock(gThreadLock);
+        for(auto & listener : gListeners)
+            gThreads.emplace_back(acceptThread, listener.get(), enqueue, requestShutdown);
+    }
+
+    void StopServing()
+    {
+        if(!gServe)
+            return;
+        gServing = false;
+        for(auto & listener : gListeners)
+            listener->close();
+        {
+            std::lock_guard<std::mutex> lock(gClientLock);
+            if(gClient)
+                gClient->close();
+        }
+        gRuns.shutdown();
+        {
+            std::lock_guard<std::mutex> lock(gThreadLock);
+            for(auto & thread : gThreads)
+            {
+                if(thread.joinable())
+                    thread.join();
+            }
+            gThreads.clear();
+        }
+        // Session threads end once their reads fail; give them a moment.
+        for(int i = 0; i < 500 && gSessions.load() > 0; i++)
+            Sleep(10);
+    }
+
+    Serve::ReferenceTable & References()
+    {
+        return gReferences;
     }
 
     void OnLog(const char* text)
@@ -669,8 +1245,15 @@ namespace JsonProtocol
         emit("state", Json::ObjectWriter().str("state", name).done());
     }
 
+    void SetNoticeSink(void (*sink)(const char* kind, const char* text))
+    {
+        gNoticeSink = sink;
+    }
+
     void OnNotice(const char* kind, const char* text)
     {
+        if(gNoticeSink)
+            gNoticeSink(kind ? kind : "", text ? text : "");
         emit("notice", Json::ObjectWriter().str("kind", kind ? kind : "").str("text", text ? text : "").done());
     }
 

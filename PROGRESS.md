@@ -94,3 +94,27 @@ Known limits: a crash is not a collection point; direct system calls bypass the 
 Checked here: `src/dbg/tests/runhide_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; `dynamichide.cpp`, `dynamicrun.cpp`, `dynamiccollect.cpp` and `debugger.cpp` type-check with MinGW-w64 for x64 and x86 in C++14 mode. Not checked: an MSVC build, the `antidebug_probe` test target (it uses MSVC-only `__try`), and `run_smoke.py` against a real `headless.exe`. Changing the instruction pointer from a breakpoint callback, which the `--hide` answers rely on, is what breakpoint commands such as `rip=[rsp]` already do, but it has not been exercised here.
 
 Not hidden: int3 hooks, timing, the parent process, `NtQueryObject` debug object counts, direct system calls. The JSON server's crash handling is client-driven (`con 1`, then `erun`), as documented in `headless-protocol.md`.
+
+## D5 — implemented, not yet run on Windows
+
+`headless.exe serve` runs the debugger in the background, hosting plugins (binary-mcp's Obsidian bridge on a bare VM) and serving the JSON protocol over TCP and named pipes. It adds a token handshake, work-directory files, `run` in a child process with a kill-on-close job, and `references`. Batch commands skip plugins unless given `--load-plugins`. Also added:
+
+- a Python client (`clients/python`);
+- an installer for a bare machine (`deploy/windows/install-headless.ps1`);
+- a Windows-VM container recipe for DECODA-style platforms (`deploy/windows-vm`).
+
+Details are in `docs/developers/headless-serve.md`.
+
+Checked here:
+
+- `src/headless/tests/servecore_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer.
+- The client tests pass against a stand-in server.
+- The headless sources, the core change and the `plugin_compat` test plugin type-check with MinGW-w64 for x64 and x86.
+
+Not checked:
+
+- an MSVC build;
+- `serve_smoke.py` on Windows;
+- Obsidian loaded under serve;
+- the VM recipe on a KVM host.
+

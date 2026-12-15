@@ -2,6 +2,8 @@
 
 `headless.exe -json` replaces the text command loop with a line protocol that another program can drive: requests on stdin, responses and events on stdout, one JSON object per line. This is milestone D1 of `headless-engine.md`. Without `-json`, `headless.exe` keeps its text protocol, which the test runner uses.
 
+`headless.exe serve` (D5) speaks the same protocol over TCP and named pipes, one client at a time, and adds a token `hello`, work-directory files and sample runs. That side is described in `headless-serve.md`; this page covers what both share.
+
 Protocol name: `x64dbg-headless/rpc-1`.
 
 ## Streams
@@ -39,7 +41,7 @@ Addresses and other machine-word values are hex strings (`"0x..."`), so 64-bit v
 
 ### Ordering
 
-Requests run one at a time in the order received, on the thread that owns command execution. Responses to well-formed requests therefore leave in request order, except `wait`, which answers when its condition is met while later requests keep running. A line that cannot be parsed is answered at once with `"id": null`. Match responses by `id`.
+Requests run one at a time in the order received, on the thread that owns command execution. Responses to well-formed requests therefore leave in request order, except `wait` and `run`, which answer when their condition is met while later requests keep running. A line that cannot be parsed is answered at once with `"id": null`. Match responses by `id`.
 
 Events are written as they happen, interleaved with responses. An event caused by a request (a `log` line from `run`, for example) can arrive before or after that request's response.
 
@@ -87,7 +89,15 @@ Waits until the session is not running, after every earlier request has run. Res
 
 ### `shutdown`
 
-Answers after every earlier request has run, then closes the session and exits. The last line written is the `shutdown` event.
+Answers after every earlier request has run, then closes the session and exits. The last line written is the `shutdown` event. Under `serve` it stops the server; a client that only wants to leave closes its connection.
+
+### `references`
+
+`params`: `offset` (default 0), `limit` (default 1000, at most 10000). Result: `name`, `columns` (titles), `total` (rows), `offset`, `rows` (arrays of cell strings). The reference view as the last command or plugin filled it: `findall`, `findallmem`, `strref`, `modcallfind` and plugins' `GuiReference*` calls. The `ref.count()` and `ref.addr(row)` expressions read the same table, as they do in the GUI.
+
+### `serve` only
+
+`hello`, `put_file`, `get_file`, `list_files`, `run` and `run_cancel` are described in `headless-serve.md`. Over `-json` the file and run methods answer `no_workdir`; `hello` answers `{"auth": "none"}`.
 
 ## Events
 
@@ -96,7 +106,7 @@ Answers after every earlier request has run, then closes the session and exits. 
 | `ready` | `protocol`, `arch`, `pid` (of headless.exe) | the core finished initializing; send requests after this |
 | `state` | `state`: `initialized`, `paused`, `running`, `stopped` | the debugger's state changes, as the GUI would show them |
 | `log` | `text` | debugger log output not captured by a `cmd` |
-| `notice` | `kind`, `text` | host messages: `symbol` (symbol log), `unhandled_gui_message`, `shutdown` (console control reason), `fatal`, `error` |
+| `notice` | `kind`, `text` | host messages: `symbol` (symbol log), `prompt` (a question or input request nobody can answer; answered "no"), `status` (status-bar text), `unhandled_gui_message`, `shutdown` (console control reason or `serve --stop`), `client` (serve: connects and disconnects), `serve`, `fatal`, `error` |
 | `create_process` | `pid`, `tid`, `base`, `entry`, `path` | process created |
 | `exit_process` | `code`, `code_hex` | process exited |
 | `create_thread` | `tid`, `start` | |
@@ -107,6 +117,8 @@ Answers after every earlier request has run, then closes the session and exits. 
 | `debug_string` | `text` | `OutputDebugString`; at most 4096 characters |
 | `exception` | `code`, `address`, `first_chance`, `flags`, `parameters` | `parameters` is the exception record's information array |
 | `breakpoint` | `type` (`software`, `hardware`, `memory`, `dll`, `exception`), `address`, `hit_count`, `name`, `module` | a breakpoint was hit |
+| `run_started` | `run_id`, `run_dir`, `pid` | serve: a `run` request started its child |
+| `run_finished` | `run_id`, `exit_code`, `cancelled` | serve: just before the `run` response |
 | `shutdown` | `reason` | the last line |
 
 A sample that crashes stops at an `exception` event with `first_chance: false`. Continuing with `run` or `erun` from there re-runs the faulting instruction and stops again. To let the sample end as it would without a debugger, send `cmd` with `con 1` (pass the exception to the sample), then `cmd` with `erun`; `exit_process` follows with the exception code, the session ends, and the server is ready for the next `init`.
@@ -116,6 +128,8 @@ Process, thread, module, exception, and breakpoint events come from the core's p
 ## Error codes
 
 `parse_error`, `invalid_request`, `request_too_large`, `unknown_method`, `invalid_params`, `invalid_expression`, `command_failed`, `not_debugging`, `read_failed`, `timeout`.
+
+Serve adds `unauthorized`, `busy` (with `"id": null`, to a second client), `no_workdir`, `not_found`, `io_error`, `too_large` and `run_failed`.
 
 ## Example session
 
@@ -147,7 +161,8 @@ The exact log text and event mix depend on settings (an entry breakpoint, for ex
 
 - `src/headless/tests/json_test.cpp` covers the JSON parser, encoder, and request handling. It builds on any host: `c++ -std=c++14 -I src/headless src/headless/json.cpp src/headless/tests/json_test.cpp -o json_test`.
 - `src/headless/tests/json_smoke.py` drives a real `headless.exe -json` through init, the system breakpoint, memory reads, run to exit, and shutdown. It is also a minimal reference client.
+- `clients/python` is the client library (standard library only) for both `-json` and `serve`.
 
 ## Not yet
 
-Network transports (TCP, named pipe) and typed methods for registers, memory writes, the memory map, modules and dumps are later milestones (D5). The batch side of D2–D4 (`run`, collection, hiding, the watchdog) is in `headless-engine.md`.
+Typed methods for registers, memory writes, the memory map, modules and dumps. Until then `cmd` and `eval` reach all of them (`mov`, `savedata`, `$result`, the `mod.*` and `mem.*` expressions). The batch side of D2–D4 (`run`, collection, hiding, the watchdog) is in `headless-engine.md`.

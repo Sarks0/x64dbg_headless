@@ -1,0 +1,6 @@
+/oem/x64dbg/
+/oem/token.txt
+/oem/setup.log
+/storage/
+/golden/
+*.iso
