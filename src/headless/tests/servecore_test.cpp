@@ -65,7 +65,8 @@ static void testPolicy()
     CHECK(ClassifyHost("10.1.2.3") == Remote);
 
     ParseEndpoint("tcp:127.0.0.1:7700", e, error);
-    CHECK(CheckListenPolicy(e, false, false, error));
+    CHECK(!CheckListenPolicy(e, false, false, error));
+    CHECK(CheckListenPolicy(e, true, false, error));
     ParseEndpoint("pipe:x", e, error);
     CHECK(CheckListenPolicy(e, false, false, error));
     ParseEndpoint("tcp:0.0.0.0:7700", e, error);

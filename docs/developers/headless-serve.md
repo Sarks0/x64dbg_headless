@@ -44,8 +44,9 @@ With no `--listen`, serve only hosts plugins. That is enough for a bridge plugin
 
 Serve refuses to start when:
 
-- the address is every interface (`0.0.0.0`, `::` or `*`). Name the interface's address instead.
-- the address is not loopback, and `--allow-remote` or a token is missing.
+- the address is every interface (`0.0.0.0`, `::`, `::0`, `0::` or `*`). Name the interface's address instead.
+- the address is TCP, including loopback, and no token is set. Any local account can connect to `127.0.0.1`. A named pipe does not need a token: its access list is the current user, SYSTEM and Administrators.
+- the address is not loopback, and `--allow-remote` is missing.
 
 Pipes are created with access for the current user, SYSTEM and Administrators, and refuse remote clients. Serve fails if another process already owns the pipe name. While serving, it always keeps the next pipe instance waiting, so no other process can take the name over between clients. TCP listeners use exclusive address use. Neither listening sockets nor pipe handles are inherited by debuggees.
 

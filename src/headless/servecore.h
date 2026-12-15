@@ -41,8 +41,9 @@ namespace Serve
 
     HostClass ClassifyHost(const std::string & host);
 
-    // Loopback and pipes need nothing. A wildcard address is always refused:
-    // name the interface. Any other address needs a token and allowRemote.
+    // Pipes need nothing: their DACL limits clients. TCP, including loopback,
+    // needs a token, because any local account can connect to 127.0.0.1.
+    // A wildcard address is always refused. Any other address also needs allowRemote.
     bool CheckListenPolicy(const Endpoint & endpoint, bool haveToken, bool allowRemote, std::string & error);
 
     // 16 to 256 printable ASCII characters, no spaces.

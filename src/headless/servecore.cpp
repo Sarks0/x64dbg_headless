@@ -369,6 +369,11 @@ namespace Serve
         switch(ClassifyHost(endpoint.host))
         {
         case Loopback:
+            if(!haveToken)
+            {
+                error = endpoint.text + " accepts every local account: a token (--token-file or X64DBG_HEADLESS_TOKEN) is required. A named pipe does not need one.";
+                return false;
+            }
             return true;
         case Wildcard:
             error = "refusing to listen on every interface (" + endpoint.text + "): name the interface's address";
