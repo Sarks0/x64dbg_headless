@@ -2,8 +2,8 @@
 
 `headless.exe serve` keeps the debugger running in the background with no GUI and no console input. It is milestone D5 of `headless-engine.md`. It covers two deployments:
 
-1. **A bare Windows machine or VM** with x64dbg installed. Plugins load as they do in the GUI, so a plugin such as binary-mcp's Obsidian bridge works with no window open. `deploy/windows/install-headless.ps1` installs the build and can start serve at logon.
-2. **A Windows VM in a Linux container**, driven over the network by a platform such as DECODA. `deploy/windows-vm/` is the recipe.
+1. **A bare Windows machine or VM** with x64dbg installed. Plugins load as they do in the GUI, so a plugin that bridges the debugger to another tool (an MCP server, for example) works with no window open. `deploy/windows/install-headless.ps1` installs the build and can start serve at logon.
+2. **A Windows VM in a Linux container**, driven over the network by an analysis platform that runs in Docker. `deploy/windows-vm/` is the recipe.
 
 Serve speaks the protocol of `headless-protocol.md` (`x64dbg-headless/rpc-1`) over TCP and named pipes. It adds a token handshake, files in a work directory, and sample runs in child processes. `clients/python` is a client library for it.
 
@@ -27,7 +27,7 @@ headless serve --stop [--name <instance>]
 | `--no-plugins` | do not load the plugins folder |
 | `--stop` | ask the named instance to exit, then return |
 
-With no `--listen`, serve only hosts plugins. That is enough for Obsidian, which brings its own listener.
+With no `--listen`, serve only hosts plugins. That is enough for a bridge plugin that brings its own listener.
 
 **Exit status:**
 
@@ -135,7 +135,7 @@ Runs a sample with `headless run` (D2–D4) in a child process, and answers when
 
 **Job object:** the child is in a kill-on-close job. `run_cancel`, the hard cap, and shutdown all end the child, the sample, and everything the sample started. The run command creates its own job for the sample inside that one, which needs Windows 8 or later.
 
-Runs do not load plugins. Batch commands (`analyze`, `export`, `script`, `run`) skip the plugins folder unless given `--load-plugins`. A plugin that owns a port or a pipe, such as Obsidian, belongs to the serving instance.
+Runs do not load plugins. Batch commands (`analyze`, `export`, `script`, `run`) skip the plugins folder unless given `--load-plugins`. A plugin that owns a port or a pipe belongs to the serving instance.
 
 ### `run_cancel`
 
@@ -154,20 +154,22 @@ Headless loads the plugins folder (`<exe dir>\plugins`, shared with `x64dbg.exe`
 | `GuiIsLogEnabled` | true |
 | `GuiGetWindowHandle` | the console window, or null when serve runs without one |
 
-**A plugin that calls `MessageBox` itself blocks.** With no window, nobody can answer the dialog, and in session 0 (a service) it is never shown at all. Obsidian does not do this. Prefer starting serve in an interactive session, as the scheduled task in `install-headless.ps1` does.
+**A plugin that calls `MessageBox` itself blocks.** With no window, nobody can answer the dialog, and in session 0 (a service) it is never shown at all. Prefer starting serve in an interactive session, as the scheduled task in `install-headless.ps1` does.
 
 `src/tests/plugin_compat` is a test plugin that checks these answers from the plugin side. `src/headless/tests/serve_smoke.py` loads it.
 
-### binary-mcp and Obsidian
+### Bridge plugins with their own listener
+
+Plugins that expose the debugger to another tool (an HTTP or MCP bridge, for example) work under serve as they do under the GUI:
 
 1. Install this build with `deploy/windows/install-headless.ps1 -Source <build>\bin -Destination C:\Tools\x64dbg`.
-2. Install Obsidian into `C:\Tools\x64dbg\x64\plugins`: point binary-mcp's installer at `X64DBG_HOME=C:\Tools\x64dbg\x64`, or copy `obsidian.dp64` and `obsidian_server.exe` there yourself.
-3. Start headless as the user binary-mcp runs as: `headless.exe serve`, or `install-headless.ps1 ... -AutoStart` for every logon. Obsidian starts its HTTP server on port 8765 as it does under the GUI.
-4. binary-mcp connects as usual (`X64DBG_HOST`, `X64DBG_PORT`).
+2. Put the plugin (`.dp64`, plus any helper programs it ships) in `C:\Tools\x64dbg\x64\plugins`. Installers that ask for the x64dbg directory take `C:\Tools\x64dbg\x64`.
+3. Start headless as the user the bridge's client runs as: `headless.exe serve`, or `install-headless.ps1 ... -AutoStart` for every logon. The plugin opens its listener as it does under the GUI.
+4. The client connects to the plugin as usual.
 
-**The token:** Obsidian writes its token to `%TEMP%`, so binary-mcp finds it automatically only when both run as the same Windows user. Otherwise set `OBSIDIAN_AUTH_TOKEN` for binary-mcp.
+**Per-user state:** a plugin that keeps a token or other state in `%TEMP%` or the user profile writes it under the account that runs headless. A client running as another user has to be given that state another way.
 
-**Mixing with the GUI:** do not run `x64dbg.exe` and `headless serve` with Obsidian at the same time. Both would load the plugin, and the second could not take the pipe or the port. `headless run` and the other batch commands skip plugins, so running them alongside is fine.
+**Mixing with the GUI:** do not run `x64dbg.exe` and `headless serve` with the same listening plugin at the same time. Both would load the plugin, and the second could not take the pipe or the port. `headless run` and the other batch commands skip plugins, so running them alongside is fine.
 
 ## Installing on a bare machine
 

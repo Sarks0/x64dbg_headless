@@ -1,21 +1,21 @@
 <#
 .SYNOPSIS
 Installs a built x64dbg (GUI and headless) on a Windows machine and, optionally,
-starts "headless serve" at logon. For a bare analysis VM, such as one driven by
-binary-mcp through the Obsidian plugin. See docs/developers/headless-serve.md.
+starts "headless serve" at logon. For a bare analysis VM, for example one driven
+through a bridge plugin with its own listener. See docs/developers/headless-serve.md.
 
 .EXAMPLE
 # From a build tree (bin\x64 and bin\x32 hold x64dbg.exe and headless.exe):
 .\install-headless.ps1 -Source C:\src\x64dbg_headless\bin -Destination C:\Tools\x64dbg
 
 .EXAMPLE
-# Also start headless at logon, with plugins (Obsidian) loaded and a local pipe:
+# Also start headless at logon, with plugins loaded and a local pipe:
 .\install-headless.ps1 -Source .\bin -Destination C:\Tools\x64dbg -AutoStart -Listen pipe:x64dbg-headless
 
 .NOTES
 Plugins go in <Destination>\x64\plugins (and x32\plugins). x64dbg.exe and
-headless.exe share that folder, so binary-mcp's installer can target it as usual
-(X64DBG_HOME = <Destination>\x64).
+headless.exe share that folder, so a plugin installer that asks for the x64dbg
+directory can be given <Destination>\x64.
 #>
 [CmdletBinding()]
 param(
@@ -25,7 +25,7 @@ param(
     # Start "headless serve" at logon of the current user (Task Scheduler).
     [switch] $AutoStart,
     # serve --listen values, e.g. "pipe:x64dbg-headless" or "tcp:127.0.0.1:7700".
-    # None: headless only hosts plugins (Obsidian has its own HTTP listener).
+    # None: headless only hosts plugins (enough for a plugin with its own listener).
     [string[]] $Listen = @(),
     [string] $WorkDir = "C:\HeadlessWork",
     [string] $TokenFile = "",
@@ -53,7 +53,7 @@ foreach ($a in $Arch) {
     }
     $to = Join-Path $Destination $a
     New-Item -ItemType Directory -Force -Path $to | Out-Null
-    # Keep plugins and settings already installed (e.g. Obsidian, x64dbg.ini).
+    # Keep plugins and settings already installed (plugins\, x64dbg.ini).
     robocopy $from $to /E /NFL /NDL /NJH /NJS /NP /XD tests plugins /XF *.ini *.dd32 *.dd64 | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying $from to $to failed (robocopy $LASTEXITCODE)" }
     New-Item -ItemType Directory -Force -Path (Join-Path $to "plugins") | Out-Null
@@ -88,5 +88,4 @@ if ($AutoStart) {
 }
 
 Write-Host ""
-Write-Host "Plugins: copy obsidian.dp64 and obsidian_server.exe into $(Join-Path $Destination 'x64\plugins')"
-Write-Host "(binary-mcp: set X64DBG_HOME=$(Join-Path $Destination 'x64') before running its installer)."
+Write-Host "Plugins go in $(Join-Path $Destination 'x64\plugins') (and x32\plugins)."

@@ -1,6 +1,6 @@
 # x64dbg headless in a Windows VM container
 
-For platforms that run everything in Docker on Linux, such as DECODA. x64dbg needs the real Windows debug API, so the container runs a Windows VM (QEMU/KVM, [dockur/windows](https://github.com/dockur/windows)) and the VM runs `headless serve`. Other containers drive it over TCP with the protocol in `docs/developers/headless-serve.md` and the client in `clients/python`.
+For platforms that run everything in Docker on Linux. x64dbg needs the real Windows debug API, so the container runs a Windows VM (QEMU/KVM, [dockur/windows](https://github.com/dockur/windows)) and the VM runs `headless serve`. Other containers drive it over TCP with the protocol in `docs/developers/headless-serve.md` and the client in `clients/python`.
 
 ```
 gateway container ──tcp:7700, token──▶ x64dbg-vm container ─▶ Windows VM ─▶ headless serve ─▶ run ─▶ sample

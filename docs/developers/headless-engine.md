@@ -392,10 +392,10 @@ D5. `headless serve`: TCP and named-pipe transports, plugins hosted with no GUI,
 
 ### What D5 implements
 
-Two deployments, chosen with the user:
+Two deployments:
 
-- a bare Windows VM, where binary-mcp drives x64dbg through its Obsidian plugin;
-- DECODA's Docker platform, whose session containers are Linux on runc or gVisor and cannot run Windows code.
+- a bare Windows machine or VM, where a client drives x64dbg through a plugin with its own listener (an MCP bridge, for example);
+- a platform that runs everything in Linux containers, where Windows code needs a Windows VM inside a container.
 
 Both use `headless serve`, documented in `headless-serve.md`:
 
@@ -406,7 +406,7 @@ Both use `headless serve`, documented in `headless-serve.md`:
 - **Batch commands skip plugins** unless given `--load-plugins`, so a run does not start a second copy of a plugin's listener.
 - **Packaging:** `clients/python`, `deploy/windows/install-headless.ps1` (bare machine, optional logon task), and `deploy/windows-vm` (dockur/windows compose file, unattended setup, snapshot reset).
 
-The Windows-VM slot behind DECODA's sandbox gateway is not built here. That is a change to DECODA's architecture and is left to that project.
+How a platform schedules and resets those VMs is the platform's business; `deploy/windows-vm` shows one container and a disk reset.
 
 ## Risks
 

@@ -1,6 +1,6 @@
 # A Windows VM (QEMU/KVM in a Linux container, dockur/windows) running
 # "headless serve", for platforms that drive x64dbg over the network, such as
-# DECODA's sandbox gateway. See README.md before the first start.
+# a sandbox gateway. See README.md before the first start.
 #
 #   scripts/stage.sh /path/to/x64dbg_headless/bin   # copy the build and a token into oem/
 #   docker compose up -d                           # first start installs Windows (long)
