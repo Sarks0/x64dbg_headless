@@ -46,6 +46,7 @@ namespace
 
         duint exitHook = 0;
         bool exitCollected = false;
+        std::vector<String> collections; // reasons, in order
 
         std::mutex lock; // guards everything below
         std::vector<TraceApi> apis;
@@ -459,6 +460,9 @@ namespace
 
     void collect(const char* reason)
     {
+        if(gState.options.dumpDir.empty() && gState.options.analysisOut.empty())
+            return;
+        gState.collections.push_back(reason);
         if(!gState.options.dumpDir.empty())
             dumpMemory(reason);
         if(!gState.options.analysisOut.empty())
@@ -478,6 +482,7 @@ namespace DynamicCollect
         gState.options = options;
         gState.exitHook = 0;
         gState.exitCollected = false;
+        gState.collections.clear();
         gState.dumpBytes = 0;
         json_decref(gState.dumps);
         gState.dumps = json_array();
@@ -578,6 +583,21 @@ namespace DynamicCollect
         collect("timeout");
     }
 
+    void CollectAtCrash()
+    {
+        collect("crash");
+    }
+
+    const char* SetBreakpoint(duint address, const String & name, bool breaking)
+    {
+        return setBreakpoint(address, name, breaking);
+    }
+
+    duint ResolveExport(const String & moduleFile, const String & function)
+    {
+        return resolveExport(moduleFile, function);
+    }
+
     void Stop()
     {
         if(!gState.started)
@@ -601,6 +621,10 @@ namespace DynamicCollect
             }
             json_object_set_new(collection, "exit_hook", json_boolean(gState.exitHook != 0));
             json_object_set_new(collection, "collected_at_exit", json_boolean(gState.exitCollected));
+            JSON reasons = json_array();
+            for(const auto & reason : gState.collections)
+                json_array_append_new(reasons, json_string(reason.c_str()));
+            json_object_set_new(collection, "collections", reasons);
             if(gState.analysis)
             {
                 json_object_set_new(collection, "analysis", gState.analysis);

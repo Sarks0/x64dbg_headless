@@ -220,6 +220,9 @@ x64dbg_add_test(
 
 x64dbg_add_membp_test()
 
+# Debuggee for src/headless/tests/run_smoke.py: --hide and crash handling.
+x64dbg_add_test(NAME antidebug_probe)
+
 # Optional. Loaded only when the DLL is placed in the headless plugins directory.
 # It is not part of analyze's critical path.
 add_library(decompiler_slot SHARED "${CMAKE_CURRENT_LIST_DIR}/decompiler_slot/plugin.cpp")

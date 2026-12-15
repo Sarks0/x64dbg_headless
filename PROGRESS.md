@@ -78,7 +78,6 @@ Checked here: `src/headless/tests/json_test.cpp` passes under GCC with AddressSa
 
 Checked here: `src/dbg/tests/runpolicy_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer; `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 in C++14 mode. Not checked: an MSVC build and `src/headless/tests/run_smoke.py` against a real `headless.exe`.
 
-Open point for D4: `--hide`.
 
 ## D3 — implemented, not yet run on Windows
 
@@ -87,3 +86,11 @@ Open point for D4: `--hide`.
 Checked here: `src/dbg/tests/runcollect_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; `dynamiccollect.cpp`, `dynamicrun.cpp`, `analyze.cpp` and `database.cpp` type-check with MinGW-w64 for both x64 and x86 in C++14 mode. Not checked: an MSVC build and `run_smoke.py` against a real `headless.exe`.
 
 Known limits: a crash is not a collection point; direct system calls bypass the exit hook and the traces; int3 breakpoints are visible to a sample that looks for them.
+
+## D4 — implemented, not yet run on Windows
+
+`run` now ends a crashing sample instead of spinning on its last-chance exception (`result: crashed`, with a crash collection point), bounds the whole run with `--watchdog` (exit status 6, a minimal report if the run stays stuck), answers the elevation prompt with no in headless mode, and hides the debugger with `--hide` (PEB flags, `_NO_DEBUG_HEAP`, the `NtQueryInformationProcess` debug classes, `ThreadHideFromDebugger`, and invalid-handle exceptions). Details are in "What D4 implements" in `docs/developers/headless-engine.md`.
+
+Checked here: `src/dbg/tests/runhide_test.cpp` passes under GCC with AddressSanitizer and UndefinedBehaviorSanitizer and under clang; `dynamichide.cpp`, `dynamicrun.cpp`, `dynamiccollect.cpp` and `debugger.cpp` type-check with MinGW-w64 for x64 and x86 in C++14 mode. Not checked: an MSVC build, the `antidebug_probe` test target (it uses MSVC-only `__try`), and `run_smoke.py` against a real `headless.exe`. Changing the instruction pointer from a breakpoint callback, which the `--hide` answers rely on, is what breakpoint commands such as `rip=[rsp]` already do, but it has not been exercised here.
+
+Not hidden: int3 hooks, timing, the parent process, `NtQueryObject` debug object counts, direct system calls. The JSON server's crash handling is client-driven (`con 1`, then `erun`), as documented in `headless-protocol.md`.

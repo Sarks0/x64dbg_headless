@@ -107,6 +107,11 @@ void dbgsetsteprepeat(bool steppingIn, duint repeat);
 void dbgsetfreezestack(bool freeze);
 void dbgclearexceptionfilters();
 void dbgaddexceptionfilter(ExceptionFilter filter);
+// Insert ahead of every other filter, so it wins for the codes it covers.
+// Call only while the debuggee is paused: the debug loop reads the list unlocked.
+void dbginsertexceptionfilter(ExceptionFilter filter);
+// Remove the first filter with exactly this range.
+void dbgremoveexceptionfilter(ExceptionRange range);
 const ExceptionFilter & dbggetexceptionfilter(unsigned int exception);
 bool dbgcmdnew(const char* name, CBCOMMAND cbCommand, bool debugonly);
 bool dbgcmddel(const char* name);

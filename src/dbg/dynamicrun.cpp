@@ -8,6 +8,7 @@
 #include "database.h"
 #include "debugger.h"
 #include "dynamiccollect.h"
+#include "dynamichide.h"
 #include "filehelper.h"
 #include "jansson/jansson_x64dbg.h"
 #include "memory.h"
@@ -34,6 +35,14 @@ namespace
     const uint64_t DumpItemLimitBytes = 256ull * 1024 * 1024;
     const uint64_t DefaultTraceMaxHits = 1000;
     const uint64_t MaxTraceMaxHits = 1000000;
+    const uint64_t DefaultWatchdogSeconds = 300;
+    const uint64_t MinWatchdogSeconds = 10;
+    const uint64_t MaxWatchdogSeconds = 86400;
+    // Exit code when the watchdog had to step in (see RunExitCode for 0-5).
+    const int WatchdogExitCode = 6;
+    // After the watchdog kills the process tree, how long the run gets to
+    // come unstuck before headless.exe is terminated.
+    const DWORD WatchdogRecoveryMs = 30000;
     const DWORD MaxChildrenListed = 256;
 
     struct RunOptions
@@ -50,6 +59,8 @@ namespace
         String analysisOut;
         std::vector<RunCollect::ApiSpec> apis;
         uint64_t traceMaxHits = DefaultTraceMaxHits;
+        bool hide = false;
+        uint64_t watchdogSeconds = DefaultWatchdogSeconds;
     };
 
     const char* const Usage =
@@ -57,7 +68,7 @@ namespace
         "                          [--timeout <seconds>] [--db <path>] [--out report.json]\n"
         "                          [--dump-dir <dir>] [--dump-limit <MiB>] [--analysis-out <file>]\n"
         "                          [--trace-api <module!function,...|@common>] [--trace-api-file <file>]\n"
-        "                          [--trace-max-hits <n>]";
+        "                          [--trace-max-hits <n>] [--hide] [--watchdog <seconds>]";
 
     JSON hexJson(duint value)
     {
@@ -169,6 +180,21 @@ namespace
                 }
                 if(arg == "--trace-api" ? !RunCollect::AddApiList(text, options.apis, error) : !readApiFile(text, options.apis, error))
                     return false;
+                continue;
+            }
+            else if(arg == "--hide")
+            {
+                options.hide = true;
+                continue;
+            }
+            else if(arg == "--watchdog")
+            {
+                String text;
+                if(!take(i, text) || !parseNumber(text, options.watchdogSeconds) || options.watchdogSeconds < MinWatchdogSeconds || options.watchdogSeconds > MaxWatchdogSeconds)
+                {
+                    error = "--watchdog requires whole seconds from 10 to 86400.";
+                    return false;
+                }
                 continue;
             }
             else if(arg == "--help" || arg == "-h")
@@ -531,6 +557,11 @@ namespace
             return list;
         }
 
+        HANDLE handle() const
+        {
+            return mJob;
+        }
+
         void close()
         {
             if(!mJob)
@@ -648,6 +679,115 @@ namespace
 
     // Everything that must happen however the run ends: stop the session, kill
     // the process tree, stop recording, and put the database path back.
+    // Who writes the report: the run (Reporting) or, if the run is stuck,
+    // the watchdog (Watchdog). Whoever moves it from Running wins.
+    enum RunPhase
+    {
+        PhaseRunning,
+        PhaseReporting,
+        PhaseWatchdog,
+    };
+    std::atomic<int> gRunPhase{ PhaseRunning };
+
+    // Bounds the whole run: if it is still going `budgetMs` after launch,
+    // kill the process tree (which unblocks a debug loop waiting on the
+    // sample); if the run is still stuck after WatchdogRecoveryMs, write a
+    // minimal report and terminate headless.exe with WatchdogExitCode.
+    class Watchdog
+    {
+    public:
+        ~Watchdog()
+        {
+            finish();
+            if(mJob)
+                CloseHandle(mJob);
+        }
+
+        bool start(uint64_t budgetMs, const String & out, const String & sample, uint64_t timeoutSeconds, uint64_t watchdogSeconds)
+        {
+            mBudgetMs = budgetMs;
+            mOut = out;
+            mSample = sample;
+            mTimeoutSeconds = timeoutSeconds;
+            mWatchdogSeconds = watchdogSeconds;
+            mDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if(!mDone)
+                return false;
+            mThread = CreateThread(nullptr, 0, threadProc, this, 0, nullptr);
+            return mThread != nullptr;
+        }
+
+        // A private handle to the job, so the watchdog never races the run
+        // closing its own.
+        void watchJob(HANDLE job)
+        {
+            HANDLE copy = nullptr;
+            if(job && DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                mJob.store(copy);
+        }
+
+        void finish()
+        {
+            if(mDone)
+                SetEvent(mDone);
+            if(mThread)
+            {
+                WaitForSingleObject(mThread, INFINITE);
+                CloseHandle(mThread);
+                mThread = nullptr;
+            }
+            if(mDone)
+            {
+                CloseHandle(mDone);
+                mDone = nullptr;
+            }
+        }
+
+        bool fired() const
+        {
+            return mFired;
+        }
+
+    private:
+        static DWORD WINAPI threadProc(void* parameter)
+        {
+            ((Watchdog*)parameter)->watch();
+            return 0;
+        }
+
+        void watch()
+        {
+            DWORD budget = mBudgetMs > 0xFFFFFFF0ull ? 0xFFFFFFF0 : DWORD(mBudgetMs);
+            if(WaitForSingleObject(mDone, budget) == WAIT_OBJECT_0)
+                return;
+            mFired = true;
+            puts("Watchdog: the run did not finish in time; terminating the process tree.");
+            fflush(stdout);
+            if(HANDLE job = mJob.load())
+                TerminateJobObject(job, 1);
+            if(WaitForSingleObject(mDone, WatchdogRecoveryMs) == WAIT_OBJECT_0)
+                return;
+            int expected = PhaseRunning;
+            if(gRunPhase.compare_exchange_strong(expected, PhaseWatchdog) && !mOut.empty())
+                writeMinimalReport();
+            puts("Watchdog: the debugger is stuck; exiting.");
+            fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), WatchdogExitCode);
+        }
+
+        void writeMinimalReport();
+
+        uint64_t mBudgetMs = 0;
+        String mOut;
+        String mSample;
+        uint64_t mTimeoutSeconds = 0;
+        uint64_t mWatchdogSeconds = 0;
+        HANDLE mDone = nullptr;
+        HANDLE mThread = nullptr;
+        std::atomic<HANDLE> mJob{ nullptr };
+        std::atomic<bool> mFired{ false };
+    };
+
     struct RunGuard
     {
         ProcessJob job;
@@ -657,9 +797,12 @@ namespace
         ~RunGuard()
         {
             DynamicCollect::Stop();
+            DynamicHide::Stop();
+            DynamicHide::RestoreEnvironment();
             if(dbgisdebugging())
                 cmddirectexec("stop");
             job.close();
+            DynamicHide::Stop();
             if(recording)
             {
                 bool truncated = false;
@@ -673,6 +816,24 @@ namespace
             }
         }
     };
+}
+
+void Watchdog::writeMinimalReport()
+{
+    // The run is stuck, possibly holding locks the full report needs, so
+    // this uses only what the watchdog was given at the start.
+    JSON root = json_object();
+    json_object_set_new(root, "schema", json_string("x64dbg-headless/run-1"));
+    JSON sample = json_object();
+    json_object_set_new(sample, "path", json_string(mSample.c_str()));
+    json_object_set_new(root, "sample", sample);
+    json_object_set_new(root, "result", json_string("watchdog"));
+    json_object_set_new(root, "timeout_seconds", json_integer((json_int_t)mTimeoutSeconds));
+    json_object_set_new(root, "watchdog_seconds", json_integer((json_int_t)mWatchdogSeconds));
+    json_object_set_new(root, "watchdog_fired", json_boolean(true));
+    json_object_set_new(root, "complete", json_boolean(false));
+    writeJsonFile(mOut, root);
+    json_decref(root);
 }
 
 int RunDynamicCommand(int argc, const char* const* argv)
@@ -704,6 +865,14 @@ int RunDynamicCommand(int argc, const char* const* argv)
         return 3;
     }
 
+    // Declared before the guard, so it still runs while the guard cleans up.
+    Watchdog watchdog;
+    gRunPhase = PhaseRunning;
+    if(!watchdog.start((options.timeoutSeconds + options.watchdogSeconds) * 1000, options.out, options.file, options.timeoutSeconds, options.watchdogSeconds))
+    {
+        puts("Could not start the watchdog.");
+        return 3;
+    }
     RunGuard guard;
     DynamicCollect::Options collectOptions;
     collectOptions.dumpDir = options.dumpDir;
@@ -734,7 +903,12 @@ int RunDynamicCommand(int argc, const char* const* argv)
     guard.recording = true;
     ULONGLONG started = GetTickCount64();
 
-    if(!HeadlessBatch::OpenSuspended(options.file, options.arguments) || !fdProcessInfo || !fdProcessInfo->hProcess)
+    if(options.hide)
+        DynamicHide::PrepareEnvironment();
+    bool launched = HeadlessBatch::OpenSuspended(options.file, options.arguments) && fdProcessInfo && fdProcessInfo->hProcess;
+    if(options.hide)
+        DynamicHide::RestoreEnvironment();
+    if(!launched)
     {
         puts("Failed to start the process at the system breakpoint.");
         return 3;
@@ -746,10 +920,16 @@ int RunDynamicCommand(int argc, const char* const* argv)
         puts(error.c_str());
         return 3;
     }
+    watchdog.watchJob(guard.job.handle());
+    // Before the pre-script, so the sample's first instruction already sees
+    // the hidden state.
+    if(options.hide)
+        DynamicHide::Apply();
 
     const char* preStatus = options.pre.empty() ? "none" : "ok";
     const char* postStatus = options.post.empty() ? "none" : "skipped";
     bool scriptFailed = false;
+    JSON crash = nullptr;
     RunPolicy policy(GetTickCount64() + options.timeoutSeconds * 1000);
 
     if(!options.pre.empty() && !HeadlessBatch::RunScriptLines(options.pre, error))
@@ -776,6 +956,20 @@ int RunDynamicCommand(int argc, const char* const* argv)
                 break;
             if(action == RunAction::Continue)
             {
+                // A last-chance exception: continuing would re-run the faulting
+                // instruction forever. Collect while the memory is intact, then
+                // hand the exception to the sample so that it ends as it would
+                // without a debugger.
+                EXCEPTION_DEBUG_INFO last = getLastExceptionInfo();
+                if(!crash && !last.dwFirstChance && last.ExceptionRecord.ExceptionCode)
+                {
+                    crash = json_object();
+                    json_object_set_new(crash, "code", hexJson(last.ExceptionRecord.ExceptionCode));
+                    json_object_set_new(crash, "address", hexJson((duint)last.ExceptionRecord.ExceptionAddress));
+                    json_object_set_new(crash, "t_ms", json_integer((json_int_t)(GetTickCount64() - gStartTick)));
+                    DynamicCollect::CollectAtCrash();
+                    cmddirectexec("con 1");
+                }
                 // Collects when this pause is the exit hook.
                 DynamicCollect::OnPaused();
                 // erun passes a pending first-chance exception to the sample's
@@ -812,16 +1006,27 @@ int RunDynamicCommand(int argc, const char* const* argv)
     if(dbgisdebugging())
         cmddirectexec("stop"); // also saves the database
     guard.job.close();
+    DynamicHide::Stop();
     bool truncated = false;
     JSON events = stopRecording(truncated);
     guard.recording = false;
     ULONGLONG duration = GetTickCount64() - started;
 
     const char* result = !options.pre.empty() && strcmp(preStatus, "failed") == 0 ? "pre_script_failed" : resultName(policy.end());
+    if(crash && policy.end() == RunEnd::Exited)
+        result = "crashed";
     int exitCode = scriptFailed ? 2 : RunExitCode(policy.end());
+    if(watchdog.fired())
+    {
+        result = "watchdog";
+        exitCode = WatchdogExitCode;
+    }
 
     bool reportOk = true;
-    if(!options.out.empty())
+    // The watchdog writes its own report if it gave up on the run.
+    int expected = PhaseRunning;
+    bool ownReport = gRunPhase.compare_exchange_strong(expected, PhaseReporting);
+    if(!options.out.empty() && ownReport)
     {
         JSON root = json_object();
         json_object_set_new(root, "schema", json_string("x64dbg-headless/run-1"));
@@ -833,6 +1038,13 @@ int RunDynamicCommand(int argc, const char* const* argv)
         json_object_set_new(sample, "arguments", json_string(options.arguments.c_str()));
         json_object_set_new(root, "sample", sample);
         json_object_set_new(root, "result", json_string(result));
+        if(crash)
+        {
+            json_object_set_new(root, "crash", crash);
+            crash = nullptr;
+        }
+        json_object_set_new(root, "watchdog_seconds", json_integer((json_int_t)options.watchdogSeconds));
+        json_object_set_new(root, "watchdog_fired", json_boolean(watchdog.fired()));
         if(gSawExit)
             json_object_set_new(root, "exit_code", json_integer(gExitCode.load()));
         if(policy.end() == RunEnd::Timeout)
@@ -849,6 +1061,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
         children = nullptr;
         json_object_set_new(root, "modules", modulesFromEvents(events));
         DynamicCollect::Report(root);
+        DynamicHide::Report(root);
         json_object_set_new(root, "events", events);
         events = nullptr;
         json_object_set_new(root, "events_truncated", json_boolean(truncated));
@@ -859,6 +1072,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
     }
     json_decref(children);
     json_decref(events);
+    json_decref(crash);
 
     printf("run complete (%s", result);
     if(gSawExit)

@@ -35,8 +35,17 @@ namespace DynamicCollect
     void Poll();
     // At the end of a timeout, process paused.
     void CollectAtTimeout();
+    // At a last-chance exception, process paused, before the sample dies.
+    void CollectAtCrash();
     // Stop watching. Safe to call more than once.
     void Stop();
     // Add "collection" and "api_trace" to the report.
     void Report(json_t* root);
+
+    // Shared with dynamichide.cpp.
+    // Set a software breakpoint unless one exists; "set", "conflict" or "failed".
+    // breaking false: break condition 0, so callbacks run and the sample resumes.
+    const char* SetBreakpoint(duint address, const String & name, bool breaking);
+    // module!function in a loaded module (function may be #ordinal); 0 if missing.
+    duint ResolveExport(const String & moduleFile, const String & function);
 }

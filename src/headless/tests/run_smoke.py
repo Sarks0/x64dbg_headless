@@ -12,6 +12,10 @@ Three runs:
      and a dump of the main module taken at the timeout.
   3. cmd.exe starts ping.exe and outlives the timeout: the child is listed in
      children_terminated and is gone after the run.
+  4. antidebug_probe.exe (built next to the oracle) sees the debugger
+     without --hide and sees nothing with it, while the exit hook still works.
+  5. antidebug_probe.exe crash: result "crashed" well before the timeout,
+     with the access violation in the report.
 
 Use the headless.exe whose architecture matches the target. Runs 2 and 3 take
 the system's ping.exe and cmd.exe for that architecture.
@@ -75,9 +79,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--headless", type=Path, required=True)
     parser.add_argument("--target", type=Path, required=True)
+    parser.add_argument("--probe", type=Path, help="antidebug_probe.exe (default: next to --target)")
     options = parser.parse_args()
     headless = options.headless.resolve()
     target = options.target.resolve()
+    probe = (options.probe or target.parent / "antidebug_probe.exe").resolve()
     sysdir = system_dir(headless)
 
     with tempfile.TemporaryDirectory() as temp:
@@ -149,6 +155,37 @@ def main():
         check(len(pings) == 1, "children: ping.exe listed in children_terminated")
         for child in children:
             check(not pid_alive(child["pid"]), "children: pid %d is gone" % child["pid"])
+
+        if probe.exists():
+            data = run(headless, workdir, "visible", ["--file", str(probe), "--timeout", "60"], 0)
+            check(data.get("result") == "exited", "visible: result is exited")
+            check(data.get("exit_code", 0) != 0, "visible: the probe sees the debugger without --hide (bits %s)" % data.get("exit_code"))
+            check("hide" not in data, "visible: no hide section")
+
+            hidden_dumps = workdir / "hidden_dumps"
+            data = run(headless, workdir, "hidden",
+                       ["--file", str(probe), "--timeout", "60", "--hide", "--dump-dir", str(hidden_dumps)], 0)
+            check(data.get("result") == "exited", "hidden: result is exited")
+            check(data.get("exit_code") == 0, "hidden: the probe sees no debugger (bits %s)" % data.get("exit_code"))
+            hide = data.get("hide", {})
+            check(hide.get("peb") is True, "hidden: PEB flags cleared")
+            hooks = {h.get("api"): h for h in hide.get("hooks", [])}
+            for api in ("ntdll!NtQueryInformationProcess", "ntdll!NtSetInformationThread", "ntdll!NtQueryInformationThread"):
+                check(hooks.get(api, {}).get("status") == "set", "hidden: %s hook set" % api)
+            check(hooks.get("ntdll!NtQueryInformationProcess", {}).get("answered", 0) >= 3, "hidden: process queries answered")
+            check(hide.get("threads_hide_skipped", 0) >= 1, "hidden: thread hide skipped")
+            check(data.get("collection", {}).get("collected_at_exit") is True, "hidden: exit hook still fires on the hidden thread")
+
+            data = run(headless, workdir, "crash", ["--file", str(probe), "--args", "crash", "--timeout", "60"], 0)
+            check(data.get("result") == "crashed", "crash: result is crashed")
+            check(data.get("crash", {}).get("code") == "0xc0000005", "crash: access violation recorded")
+            check(data.get("duration_ms", 60000) < 30000, "crash: ended without waiting for the timeout")
+        else:
+            check(False, "antidebug_probe.exe found at %s" % probe)
+
+        status = subprocess.run([str(headless), "run", "--file", str(target), "--watchdog", "5"], cwd=str(headless.parent),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        check(status == 3, "bad --watchdog: exit status 3")
 
         status = subprocess.run([str(headless), "run", "--file", str(workdir / "missing.exe")], cwd=str(headless.parent),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode

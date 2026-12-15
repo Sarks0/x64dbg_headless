@@ -256,12 +256,12 @@ x64dbg-headless run --file <sample> [--args "..."] [--pre <script>] [--post <scr
                     [--timeout <seconds>] [--hide] [--db <path>] [--out report.json]
                     [--dump-dir <dir>] [--dump-limit <MiB>] [--analysis-out <file>]
                     [--trace-api <module!function,...|@common>] [--trace-api-file <file>]
-                    [--trace-max-hits <n>]
+                    [--trace-max-hits <n>] [--watchdog <seconds>]
 ```
 
 The sequence follows `analyzeHeadless`: launch at the system breakpoint, run the pre-script (breakpoints, conditional logging, debugger hiding), continue until the process exits or the timeout, pause, run the post-script (dumps, final reads), save the `.dd`, write the report, and terminate the process tree. The report is schema v1 plus a `dynamic` object: the event log, breakpoint hit counts, modules loaded at runtime, and the dump files written.
 
-Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failure, 3 the file or mode cannot be opened, 4 the timeout fired (results are still written), 5 the debugger lost the process unexpectedly.
+Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failure, 3 the file or mode cannot be opened, 4 the timeout fired (results are still written), 5 the debugger lost the process unexpectedly, 6 the watchdog had to end a stuck run (D4).
 
 #### What D2 implements
 
@@ -281,7 +281,7 @@ Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failu
 | Field | Meaning |
 |---|---|
 | `sample` | `path`, `sha256`, `arguments` |
-| `result` | `exited`, `timeout`, `lost` or `pre_script_failed` |
+| `result` | `exited`, `crashed` (D4), `timeout`, `lost`, `pre_script_failed` or `watchdog` (D4) |
 | `exit_code` | The sample's exit code, when it exited |
 | `paused_at_end` | On a timeout, whether the pause succeeded |
 | `timeout_seconds`, `duration_ms` | The limit and the time from launch to the end of cleanup |
@@ -296,6 +296,9 @@ Events use the names and fields of the JSON protocol's events (`create_process`,
 | `modules` | Modules seen during the run, from the event log: `name`, `path`, `base`, `size`, `main`, `loaded_t_ms`, `unloaded_t_ms` |
 | `collection` | With `--dump-dir` or `--analysis-out`: see D3 below |
 | `api_trace` | With `--trace-api` or `--trace-api-file`: see D3 below |
+| `crash` | When the sample crashed: see D4 below |
+| `watchdog_seconds`, `watchdog_fired` | The `--watchdog` value and whether it fired: see D4 below |
+| `hide` | With `--hide`: see D4 below |
 
 `src/headless/tests/run_smoke.py` checks, on Windows: a run to exit with dumps, a live analysis export and a traced call; a timeout with a dump; and a child process killed at the end.
 
@@ -342,6 +345,38 @@ The breakpoints are int3 patches in the sample's own memory, so a sample that ch
 | `apis` | `api`, `status` (`set`, `pending` when the module never loaded, `unresolved`, `conflict`, `duplicate` when another entry resolved to the same address, `failed`), `address`, `hits`, `limit_reached` |
 | `calls`, `calls_truncated` | `api`, `address`, `t_ms`, `tid`, `return`, `args` (`value` and optional `text`) |
 
+#### What D4 implements
+
+**Crashes.** When the sample raises an exception it does not handle, the core stops at the last-chance exception. Continuing from there re-runs the faulting instruction, so before D4 a crashing sample spun until the timeout. Now the run records the exception in `crash` (`code`, `address`, `t_ms`), collects (`reason: crash`) while the memory is still intact, and passes the exception to the sample, which ends as it would without a debugger. `result` is `crashed` and the exit status is 0: the run completed. A client of the JSON protocol does the same with `cmd con 1` and then `cmd erun` (see `headless-protocol.md`).
+
+**Watchdog** (`--watchdog`, default 300 seconds, 10 to 86400). The whole run, from launch to the report, gets `--timeout` plus `--watchdog` seconds. Past that, a watchdog thread terminates the process tree, which unblocks a debug loop that is waiting on the sample. If the run then finishes, its report has `result: watchdog` and `watchdog_fired: true`, and the exit status is 6. If it is still stuck 30 seconds later, the watchdog writes a minimal report (`complete: false`) and terminates `headless.exe` with 6. A run that is already writing its report is never interrupted by a second writer. The watchdog covers a stuck `stop`, a pre- or post-script that never returns, and analysis that takes too long; collection time counts against it.
+
+**Elevation.** A sample whose manifest requires administrator rights used to make the core ask, in a message box, whether to restart as administrator; nobody can answer that in headless mode, so the run hung. Headless now answers no, logs that the executable requires elevation, and the run fails with 3. Run `headless.exe` elevated for such samples (a Windows container's default `ContainerAdministrator` account is elevated).
+
+**Hiding** (`--hide`). Applied at the system breakpoint, before the pre-script, so the sample's first instruction already sees it:
+
+- The PEB: `BeingDebugged`, the heap flags in `NtGlobalFlag`, and the process heap's `Flags` and `ForceFlags`, in the native PEB and the WoW64 one. This is the existing `HideDebugger` command.
+- `_NO_DEBUG_HEAP=1` is set in `headless.exe`'s environment while the sample is created, so the sample inherits it and the loader does not switch on the debug heap. That relies on the debug engine creating the process without its own environment block; it has not been checked on Windows.
+- `NtQueryInformationProcess` on the sample itself for `ProcessDebugPort`, `ProcessDebugObjectHandle` and `ProcessDebugFlags` returns what a process with no debugger gets: no port, `STATUS_PORT_NOT_SET`, and `NoDebugInherit`. `CheckRemoteDebuggerPresent` goes through the first of these. Other classes, other processes, and wrong buffer lengths reach the real call.
+- `NtSetInformationThread(ThreadHideFromDebugger)` on a thread of the sample is skipped and reports success. A real hide would stop the debugger seeing that thread, and a breakpoint the thread then hits (the exit hook, a trace) would kill the sample. `NtQueryInformationThread(ThreadHideFromDebugger)` then answers TRUE for that thread, as it would after a real hide.
+- `STATUS_INVALID_HANDLE` and `STATUS_HANDLE_NOT_CLOSABLE`, which a debugged process raises when it closes a bad handle and a normal process does not, are swallowed without stopping.
+
+The three calls are answered from non-pausing breakpoints at their first instruction: the run writes the output and return length, sets the return value, and returns to the caller without running the function. The logic for what to answer is in `src/dbg/runhide.h`, with tests in `src/dbg/tests/runhide_test.cpp`.
+
+What `--hide` does not hide: the int3 bytes of its own hooks, the exit hook and traces (a sample that reads ntdll's prologues sees them); timing differences (`rdtsc`, `GetTickCount`, `QueryPerformanceCounter`); the parent process (`headless.exe`); debug object counts from `NtQueryObject`; and system calls made without going through ntdll.
+
+The report's `hide`:
+
+| Field | Meaning |
+|---|---|
+| `peb` | Whether the PEB flags were cleared |
+| `no_debug_heap` | Whether `_NO_DEBUG_HEAP` was set for the launch |
+| `swallowed_exceptions` | The exception codes swallowed |
+| `hooks` | `api`, `status` (as for `api_trace`), `hits`, and `answered`: calls answered without running them |
+| `threads_hide_skipped` | Threads whose hide request was skipped |
+
+`src/tests/antidebug_probe/target.cpp` is a debuggee whose exit code is a bitmask of the checks above that saw a debugger; `run_smoke.py` expects nonzero without `--hide` and zero with it, and uses the same probe's `crash` mode for the crash path.
+
 ### Milestones
 
 D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner. Implemented as `headless.exe -json`; the reference is `headless-protocol.md`.
@@ -350,7 +385,7 @@ D2. `run` batch subcommand with `--timeout`, process-tree termination on every e
 
 D3. Collection: module and region dumps, API tracing, and a live analysis export. Implemented; not yet run on Windows.
 
-D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop.
+D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop. Implemented for `run` (timing is not hidden); not yet run on Windows.
 
 D5. TCP and named-pipe transports for `--serve`, a small client library, and one container image built for the chosen environment.
 

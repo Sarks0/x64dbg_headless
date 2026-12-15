@@ -499,6 +499,23 @@ void dbgaddexceptionfilter(ExceptionFilter filter)
     exceptionFilters.push_back(filter);
 }
 
+void dbginsertexceptionfilter(ExceptionFilter filter)
+{
+    exceptionFilters.insert(exceptionFilters.begin(), filter);
+}
+
+void dbgremoveexceptionfilter(ExceptionRange range)
+{
+    for(auto it = exceptionFilters.begin(); it != exceptionFilters.end(); ++it)
+    {
+        if(it->range.start == range.start && it->range.end == range.end)
+        {
+            exceptionFilters.erase(it);
+            return;
+        }
+    }
+}
+
 const ExceptionFilter & dbggetexceptionfilter(unsigned int exception)
 {
     for(unsigned int i = 0; i < exceptionFilters.size(); i++)
@@ -3189,7 +3206,10 @@ static void debugLoopFunction(INIT_STRUCT* init)
             {
                 auto msg = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "The executable you are trying to debug requires elevation. Restart as admin?")));
                 auto title = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Elevation")));
-                auto answer = MessageBoxW(GuiGetWindowHandle(), msg.c_str(), title.c_str(), MB_ICONQUESTION | MB_YESNO);
+                // Nobody can answer a dialog in headless mode, and it would block the run.
+                auto answer = BridgeIsHeadless() ? IDNO : MessageBoxW(GuiGetWindowHandle(), msg.c_str(), title.c_str(), MB_ICONQUESTION | MB_YESNO);
+                if(BridgeIsHeadless())
+                    dputs(QT_TRANSLATE_NOOP("DBG", "The executable requires elevation: run headless elevated."));
                 wchar_t wszProgramPath[MAX_PATH] = L"";
                 if(answer == IDYES && dbgrestartadmin())
                 {

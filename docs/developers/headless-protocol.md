@@ -109,6 +109,8 @@ Answers after every earlier request has run, then closes the session and exits. 
 | `breakpoint` | `type` (`software`, `hardware`, `memory`, `dll`, `exception`), `address`, `hit_count`, `name`, `module` | a breakpoint was hit |
 | `shutdown` | `reason` | the last line |
 
+A sample that crashes stops at an `exception` event with `first_chance: false`. Continuing with `run` or `erun` from there re-runs the faulting instruction and stops again. To let the sample end as it would without a debugger, send `cmd` with `con 1` (pass the exception to the sample), then `cmd` with `erun`; `exit_process` follows with the exception code, the session ends, and the server is ready for the next `init`.
+
 Process, thread, module, exception, and breakpoint events come from the core's plugin callbacks, so they fire in the GUI build too once the same server is offered as a plugin.
 
 ## Error codes
@@ -148,4 +150,4 @@ The exact log text and event mix depend on settings (an entry breakpoint, for ex
 
 ## Not yet
 
-Network transports (TCP, named pipe), typed methods for registers, memory writes, the memory map, modules and dumps, and the `run` batch command are later milestones (D2–D5).
+Network transports (TCP, named pipe) and typed methods for registers, memory writes, the memory map, modules and dumps are later milestones (D5). The batch side of D2–D4 (`run`, collection, hiding, the watchdog) is in `headless-engine.md`.
