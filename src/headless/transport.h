@@ -22,6 +22,15 @@ namespace Transport
         // Wakes a blocked read or write. Safe from any thread, more than once.
         virtual void close() = 0;
         virtual std::string peer() const = 0;
+        // 0 waits indefinitely. A positive value makes read() return false when
+        // nothing arrives in time, so an unauthenticated client cannot sit forever.
+        void setReadTimeoutMs(unsigned ms)
+        {
+            mReadTimeoutMs = ms;
+        }
+
+    protected:
+        unsigned mReadTimeoutMs = 0;
     };
 
     // A client that does not read for this long is dropped, so a stuck client

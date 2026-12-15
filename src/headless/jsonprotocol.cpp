@@ -57,7 +57,9 @@ namespace JsonProtocol
         std::vector<std::thread> gThreads; // accept and session threads
         std::mutex gThreadLock;
         std::mutex gClientLock;
-        ConnectionPtr gClient; // the one client being served
+        ConnectionPtr gClient; // the one authenticated client (or the only client, when no token is set)
+        std::atomic<int> gSessions{ 0 };
+        std::atomic<int> gPendingAuth{ 0 };
         std::atomic<bool> gServing{ false };
         ServeRun::Manager gRuns;
         Serve::ReferenceTable gReferences;
@@ -67,6 +69,8 @@ namespace JsonProtocol
         const uint64_t MaxFileChunk = 768 * 1024;
         const uint64_t MaxPutFileSize = 1024ull * 1024 * 1024;
         const int MaxHelloFailures = 3;
+        const uint64_t AuthWindowMs = 10000;
+        const int MaxPendingAuth = 8;
 
         // Log text produced while a cmd request runs is returned in its response.
         // Everything else is a log event.
@@ -788,7 +792,9 @@ namespace JsonProtocol
             ConnectionPtr connection;
             bool needAuth = false;
             bool authenticated = false;
+            bool holdsSlot = false;
             int helloFailures = 0;
+            uint64_t authDeadline = 0;
         };
 
         enum LineResult
@@ -821,7 +827,21 @@ namespace JsonProtocol
                 respond(session.connection, request.idJson, failure("unauthorized", "wrong token"));
                 return session.helloFailures >= MaxHelloFailures ? EndConnection : KeepReading;
             }
+            bool wasPending = session.needAuth && !session.holdsSlot;
+            {
+                std::lock_guard<std::mutex> lock(gClientLock);
+                if(gClient && gClient != session.connection)
+                {
+                    respond(session.connection, request.idJson, failure("busy", "another client is connected; one client at a time"));
+                    return EndConnection;
+                }
+                gClient = session.connection;
+                session.holdsSlot = true;
+            }
+            if(wasPending)
+                gPendingAuth--;
             session.authenticated = true;
+            session.connection->setReadTimeoutMs(0);
             makeEventTarget(session.connection);
             respond(session.connection, request.idJson, success(Json::ObjectWriter().str("auth", "token").done()));
             return KeepReading;
@@ -965,6 +985,13 @@ namespace JsonProtocol
             };
             while(result == KeepReading && !stop())
             {
+                if(session.needAuth && !session.authenticated)
+                {
+                    uint64_t now = GetTickCount64();
+                    if(now >= session.authDeadline)
+                        return EndConnection;
+                    session.connection->setReadTimeoutMs((unsigned)(session.authDeadline - now));
+                }
                 size_t read = 0;
                 if(!session.connection->read(chunk.data(), chunk.size(), read))
                 {
@@ -1014,13 +1041,13 @@ namespace JsonProtocol
             return Json::Event("ready", w.done());
         }
 
-        std::atomic<int> gSessions{ 0 };
-
         void sessionThread(ConnectionPtr connection, Enqueue enqueue, std::function<void()> requestShutdown)
         {
             Session session;
             session.connection = connection;
             session.needAuth = !gConfig.token.empty();
+            session.authDeadline = GetTickCount64() + AuthWindowMs;
+            session.holdsSlot = !session.needAuth;
             if(!session.needAuth)
                 makeEventTarget(connection);
             writeLine(connection, readyEvent(true, session.needAuth));
@@ -1039,6 +1066,8 @@ namespace JsonProtocol
                 if(gClient == connection)
                     gClient = nullptr;
             }
+            if(session.needAuth && !session.holdsSlot)
+                gPendingAuth--;
             connection->close();
             OnNotice("client", ("disconnected: " + connection->peer()).c_str());
             if(result == EndServer)
@@ -1060,14 +1089,20 @@ namespace JsonProtocol
                         OnNotice("error", (listener->describe() + ": stopped accepting clients").c_str());
                     return;
                 }
+                bool requireAuth = !gConfig.token.empty();
                 std::lock_guard<std::mutex> lock(gClientLock);
-                if(gClient || !gServing)
+                if(gClient || !gServing || (requireAuth && gPendingAuth >= MaxPendingAuth))
                 {
-                    writeLine(connection, Json::ErrorResponse("null", "busy", "another client is connected; one client at a time"));
+                    const char* code = gClient ? "busy" : "unavailable";
+                    const char* message = gClient ? "another client is connected; one client at a time" : "too many unauthenticated clients";
+                    writeLine(connection, Json::ErrorResponse("null", code, message));
                     connection->close();
                     continue;
                 }
-                gClient = connection;
+                if(!requireAuth)
+                    gClient = connection;
+                else
+                    gPendingAuth++;
                 gSessions++;
                 std::thread(sessionThread, connection, enqueue, requestShutdown).detach();
             }

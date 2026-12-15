@@ -129,7 +129,7 @@ namespace Transport
                 received = 0;
                 DWORD want = size > 0x100000 ? 0x100000 : (DWORD)size;
                 DWORD got = 0;
-                if(!transfer(false, buffer, want, got, INFINITE) || got == 0)
+                if(!transfer(false, buffer, want, got, mReadTimeoutMs ? mReadTimeoutMs : INFINITE) || got == 0)
                     return false;
                 received = got;
                 return true;
@@ -223,6 +223,18 @@ namespace Transport
                 received = 0;
                 if(mClosed)
                     return false;
+                if(mReadTimeoutMs)
+                {
+                    fd_set ready;
+                    FD_ZERO(&ready);
+                    FD_SET(mSocket, &ready);
+                    timeval wait;
+                    wait.tv_sec = (long)(mReadTimeoutMs / 1000);
+                    wait.tv_usec = (long)((mReadTimeoutMs % 1000) * 1000);
+                    int selected = select(0, &ready, nullptr, nullptr, &wait);
+                    if(selected <= 0)
+                        return false;
+                }
                 int want = size > 0x100000 ? 0x100000 : (int)size;
                 int got = recv(mSocket, buffer, want, 0);
                 if(got <= 0)

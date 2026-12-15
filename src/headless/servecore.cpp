@@ -102,6 +102,172 @@ namespace Serve
             return false;
         }
 
+        bool parseIpv4Tail(const std::string & text, uint16_t & hi, uint16_t & lo)
+        {
+            unsigned parts[4] = {};
+            size_t i = 0;
+            for(int part = 0; part < 4; part++)
+            {
+                if(i >= text.size() || text[i] < '0' || text[i] > '9')
+                    return false;
+                unsigned value = 0;
+                int digits = 0;
+                while(i < text.size() && text[i] >= '0' && text[i] <= '9')
+                {
+                    value = value * 10 + unsigned(text[i] - '0');
+                    digits++;
+                    i++;
+                    if(value > 255 || digits > 3)
+                        return false;
+                }
+                if(digits > 1 && text[i - digits] == '0')
+                    return false;
+                parts[part] = value;
+                if(part < 3)
+                {
+                    if(i >= text.size() || text[i] != '.')
+                        return false;
+                    i++;
+                }
+            }
+            if(i != text.size())
+                return false;
+            hi = (uint16_t)((parts[0] << 8) | parts[1]);
+            lo = (uint16_t)((parts[2] << 8) | parts[3]);
+            return true;
+        }
+
+        bool parseHextet(const std::string & text, uint16_t & out)
+        {
+            if(text.empty() || text.size() > 4)
+                return false;
+            unsigned value = 0;
+            for(char ch : text)
+            {
+                int digit = -1;
+                if(ch >= '0' && ch <= '9')
+                    digit = ch - '0';
+                else if(ch >= 'a' && ch <= 'f')
+                    digit = ch - 'a' + 10;
+                else if(ch >= 'A' && ch <= 'F')
+                    digit = ch - 'A' + 10;
+                if(digit < 0)
+                    return false;
+                value = (value << 4) | (unsigned)digit;
+            }
+            out = (uint16_t)value;
+            return true;
+        }
+
+        bool parseIpv6Side(const std::string & text, uint16_t* groups, int & count)
+        {
+            count = 0;
+            if(text.empty())
+                return true;
+            size_t i = 0;
+            while(i <= text.size())
+            {
+                size_t colon = text.find(':', i);
+                std::string token = text.substr(i, colon == std::string::npos ? std::string::npos : colon - i);
+                if(token.find('.') != std::string::npos)
+                {
+                    if(colon != std::string::npos || count + 2 > 8)
+                        return false;
+                    return parseIpv4Tail(token, groups[count], groups[count + 1]) && (count += 2, true);
+                }
+                if(count >= 8 || !parseHextet(token, groups[count]))
+                    return false;
+                count++;
+                if(colon == std::string::npos)
+                    break;
+                i = colon + 1;
+            }
+            return true;
+        }
+
+        // True when the text is an IPv6 literal whose 16 address bytes are zero
+        // (::0, 0::, and the fully written form all bind every interface).
+        bool ipv6Unspecified(const std::string & host)
+        {
+            if(host.find(':') == std::string::npos)
+                return false;
+            if(host.find("::") != host.rfind("::"))
+                return false;
+            std::string left = host;
+            std::string right;
+            bool compressed = false;
+            size_t gap = host.find("::");
+            if(gap != std::string::npos)
+            {
+                compressed = true;
+                left = host.substr(0, gap);
+                right = host.substr(gap + 2);
+            }
+            uint16_t head[8] = {};
+            uint16_t tail[8] = {};
+            int headCount = 0;
+            int tailCount = 0;
+            if(!parseIpv6Side(left, head, headCount) || (compressed && !parseIpv6Side(right, tail, tailCount)))
+                return false;
+            if(!compressed && headCount != 8)
+                return false;
+            if(compressed && headCount + tailCount > 8)
+                return false;
+            for(int i = 0; i < headCount; i++)
+            {
+                if(head[i])
+                    return false;
+            }
+            for(int i = 0; i < tailCount; i++)
+            {
+                if(tail[i])
+                    return false;
+            }
+            return true;
+        }
+
+        bool ipv6Loopback(const std::string & host)
+        {
+            if(host.find(':') == std::string::npos || ipv6Unspecified(host))
+                return false;
+            size_t gap = host.find("::");
+            if(gap != host.rfind("::"))
+                return false;
+            std::string left = host;
+            std::string right;
+            bool compressed = false;
+            if(gap != std::string::npos)
+            {
+                compressed = true;
+                left = host.substr(0, gap);
+                right = host.substr(gap + 2);
+            }
+            uint16_t head[8] = {};
+            uint16_t tail[8] = {};
+            int headCount = 0;
+            int tailCount = 0;
+            if(!parseIpv6Side(left, head, headCount) || (compressed && !parseIpv6Side(right, tail, tailCount)))
+                return false;
+            if(!compressed && headCount != 8)
+                return false;
+            if(compressed && headCount + tailCount > 8)
+                return false;
+            uint16_t groups[8] = {};
+            int at = 0;
+            for(int i = 0; i < headCount; i++)
+                groups[at++] = head[i];
+            if(compressed)
+                at += 8 - headCount - tailCount;
+            for(int i = 0; i < tailCount; i++)
+                groups[at++] = tail[i];
+            for(int i = 0; i < 7; i++)
+            {
+                if(groups[i])
+                    return false;
+            }
+            return groups[7] == 1;
+        }
+
         int base64Value(char ch)
         {
             if(ch >= 'A' && ch <= 'Z')
@@ -187,9 +353,11 @@ namespace Serve
 
     HostClass ClassifyHost(const std::string & host)
     {
-        if(host.empty() || host == "*" || host == "0.0.0.0" || host == "::" || host == "0:0:0:0:0:0:0:0")
+        if(host.empty() || host == "*")
             return Wildcard;
-        if(host == "::1" || host == "0:0:0:0:0:0:0:1" || (isIpv4(host) && host.compare(0, 4, "127.") == 0))
+        if(host == "0.0.0.0" || ipv6Unspecified(host))
+            return Wildcard;
+        if(host == "::1" || ipv6Loopback(host) || (isIpv4(host) && host.compare(0, 4, "127.") == 0))
             return Loopback;
         return Remote;
     }

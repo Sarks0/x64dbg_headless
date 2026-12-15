@@ -8,11 +8,16 @@ $work = "C:\HeadlessWork"
 $secrets = "C:\ProgramData\x64dbg-headless"
 
 New-Item -ItemType Directory -Force -Path $tools, $work, $secrets | Out-Null
+# Lock the secrets directory before any file is copied into it. A file copied
+# first inherits ProgramData's Users-read DACL, and icacls without /T does not
+# rewrite children that already exist.
+icacls $secrets /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
 robocopy (Join-Path $oem "x64dbg") $tools /E /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { throw "copying x64dbg failed ($LASTEXITCODE)" }
 
-Copy-Item (Join-Path $oem "token.txt") (Join-Path $secrets "token.txt") -Force
-icacls $secrets /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+$tokenPath = Join-Path $secrets "token.txt"
+Copy-Item (Join-Path $oem "token.txt") $tokenPath -Force
+icacls $tokenPath /inheritance:r /grant:r "SYSTEM:F" "Administrators:F" | Out-Null
 Copy-Item (Join-Path $oem "start-serve.ps1") (Join-Path $secrets "start-serve.ps1") -Force
 
 # Samples and dumps must survive: keep Defender out of the work directory

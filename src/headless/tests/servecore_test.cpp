@@ -56,7 +56,12 @@ static void testPolicy()
     CHECK(ClassifyHost("::1") == Loopback);
     CHECK(ClassifyHost("0.0.0.0") == Wildcard);
     CHECK(ClassifyHost("::") == Wildcard);
+    CHECK(ClassifyHost("::0") == Wildcard);
+    CHECK(ClassifyHost("0::") == Wildcard);
+    CHECK(ClassifyHost("0:0:0:0:0:0:0:0") == Wildcard);
     CHECK(ClassifyHost("*") == Wildcard);
+    CHECK(ClassifyHost("::1") == Loopback);
+    CHECK(ClassifyHost("0:0:0:0:0:0:0:1") == Loopback);
     CHECK(ClassifyHost("10.1.2.3") == Remote);
 
     ParseEndpoint("tcp:127.0.0.1:7700", e, error);
@@ -66,6 +71,10 @@ static void testPolicy()
     ParseEndpoint("tcp:0.0.0.0:7700", e, error);
     CHECK(!CheckListenPolicy(e, true, true, error));
     ParseEndpoint("tcp:*:7700", e, error);
+    CHECK(!CheckListenPolicy(e, true, true, error));
+    ParseEndpoint("tcp:[::0]:7700", e, error);
+    CHECK(!CheckListenPolicy(e, true, true, error));
+    ParseEndpoint("tcp:[0::]:7700", e, error);
     CHECK(!CheckListenPolicy(e, true, true, error));
     ParseEndpoint("tcp:10.0.0.5:7700", e, error);
     CHECK(!CheckListenPolicy(e, true, false, error));
