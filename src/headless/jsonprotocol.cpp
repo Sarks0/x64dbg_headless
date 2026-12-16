@@ -8,7 +8,9 @@
 #include "../dbg/_plugins.h"
 
 #include <cctype>
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <fcntl.h>
 #include <io.h>
 #include <cstdio>
@@ -61,6 +63,10 @@ namespace JsonProtocol
         ConnectionPtr gClient; // the one authenticated client (or the only client, when no token is set)
         std::atomic<int> gSessions{ 0 };
         std::atomic<int> gPendingAuth{ 0 };
+        // Oldest unauthenticated connection first. Guarded by gClientLock.
+        // A new connection displaces the oldest once this reaches MaxPendingAuth,
+        // so a client that has the token is not stuck behind a full cap.
+        std::deque<ConnectionPtr> gPendingOrder;
         std::atomic<bool> gServing{ false };
         ServeRun::Manager gRuns;
         Serve::ReferenceTable gReferences;
@@ -838,6 +844,17 @@ namespace JsonProtocol
             gEvents = connection;
         }
 
+        // Caller holds gClientLock. A connection is pending only until hello
+        // succeeds or this removes it.
+        void erasePending(const ConnectionPtr & connection)
+        {
+            auto found = std::find(gPendingOrder.begin(), gPendingOrder.end(), connection);
+            if(found == gPendingOrder.end())
+                return;
+            gPendingOrder.erase(found);
+            gPendingAuth--;
+        }
+
         LineResult handleHello(Session & session, const Json::Request & request)
         {
             if(!session.needAuth)
@@ -855,19 +872,23 @@ namespace JsonProtocol
                 respond(session.connection, request.idJson, failure("unauthorized", "wrong token"));
                 return session.helloFailures >= MaxHelloFailures ? EndConnection : KeepReading;
             }
-            bool wasPending = session.needAuth && !session.holdsSlot;
+            bool busy = false;
             {
                 std::lock_guard<std::mutex> lock(gClientLock);
                 if(gClient && gClient != session.connection)
+                    busy = true;
+                else
                 {
-                    respond(session.connection, request.idJson, failure("busy", "another client is connected; one client at a time"));
-                    return EndConnection;
+                    erasePending(session.connection);
+                    gClient = session.connection;
+                    session.holdsSlot = true;
                 }
-                gClient = session.connection;
-                session.holdsSlot = true;
             }
-            if(wasPending)
-                gPendingAuth--;
+            if(busy)
+            {
+                respond(session.connection, request.idJson, failure("busy", "another client is connected; one client at a time"));
+                return EndConnection;
+            }
             session.authenticated = true;
             session.connection->setReadTimeoutMs(0);
             makeEventTarget(session.connection);
@@ -1093,9 +1114,8 @@ namespace JsonProtocol
                 std::lock_guard<std::mutex> lock(gClientLock);
                 if(gClient == connection)
                     gClient = nullptr;
+                erasePending(connection);
             }
-            if(session.needAuth && !session.holdsSlot)
-                gPendingAuth--;
             connection->close();
             OnNotice("client", ("disconnected: " + connection->peer()).c_str());
             if(result == EndServer)
@@ -1118,20 +1138,35 @@ namespace JsonProtocol
                     return;
                 }
                 bool requireAuth = !gConfig.token.empty();
-                std::lock_guard<std::mutex> lock(gClientLock);
-                if(gClient || !gServing || (requireAuth && gPendingAuth >= MaxPendingAuth))
+                ConnectionPtr displaced;
                 {
-                    const char* code = gClient ? "busy" : "unavailable";
-                    const char* message = gClient ? "another client is connected; one client at a time" : "too many unauthenticated clients";
-                    writeLine(connection, Json::ErrorResponse("null", code, message));
-                    connection->close();
-                    continue;
+                    std::lock_guard<std::mutex> lock(gClientLock);
+                    if(gClient || !gServing)
+                    {
+                        const char* message = gClient ? "another client is connected; one client at a time" : "the server is stopping";
+                        writeLine(connection, Json::ErrorResponse("null", gClient ? "busy" : "unavailable", message));
+                        connection->close();
+                        continue;
+                    }
+                    if(requireAuth && (int)gPendingOrder.size() >= MaxPendingAuth)
+                    {
+                        displaced = gPendingOrder.front();
+                        erasePending(displaced);
+                    }
+                    if(!requireAuth)
+                        gClient = connection;
+                    else
+                    {
+                        gPendingOrder.push_back(connection);
+                        gPendingAuth++;
+                    }
+                    gSessions++;
                 }
-                if(!requireAuth)
-                    gClient = connection;
-                else
-                    gPendingAuth++;
-                gSessions++;
+                if(displaced)
+                {
+                    writeLine(displaced, Json::ErrorResponse("null", "displaced", "a newer connection took this unauthenticated slot"));
+                    displaced->close();
+                }
                 std::thread(sessionThread, connection, enqueue, requestShutdown).detach();
             }
         }

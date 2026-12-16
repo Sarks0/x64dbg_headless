@@ -66,7 +66,7 @@ The VM recipe keeps the token readable by SYSTEM and Administrators, and starts 
 {"event":"ready","protocol":"x64dbg-headless/rpc-1","arch":"x64","pid":4120,"auth":"token","serve":true,"workdir":true}
 ```
 
-With `auth: "token"`, the client must send `hello` within 10 seconds. Until then only `ping` is answered, other requests get `unauthorized`, and no events are sent. That connection does not hold the single client slot, so a client that never sends the token cannot lock out the one that does. Three wrong tokens, or no successful `hello` within 10 seconds, closes the connection.
+With `auth: "token"`, the client must send `hello` within 10 seconds. Until then only `ping` is answered, other requests get `unauthorized`, and no events are sent. That connection does not hold the single client slot. At most 8 connections may be waiting to send `hello`. A newer connection displaces the oldest of those, so unauthenticated connections cannot fill the cap and refuse the client that has the token. Three wrong tokens, or no successful `hello` within 10 seconds, closes the connection.
 
 **Writes:** a client that does not read for 30 seconds is disconnected, so a stalled client cannot stall the debug loop that writes events.
 
