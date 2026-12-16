@@ -7,6 +7,7 @@ Debug Control
    :maxdepth: 0
    
    InitDebug
+   initstatic
    StopDebug
    AttachDebugger
    DetachDebugger

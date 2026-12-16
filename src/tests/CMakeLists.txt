@@ -199,6 +199,16 @@ x64dbg_add_test(
 )
 
 x64dbg_add_test(
+    NAME static_oracle
+    TARGET_COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/GS->" "$<$<CXX_COMPILER_ID:MSVC>:/GR->" "$<$<CXX_COMPILER_ID:MSVC>:/Zl>"
+    TARGET_LINK_LIBRARIES kernel32
+    TARGET_LINK_OPTIONS
+        "LINKER:/entry:start"
+        "LINKER:/incremental:no"
+        "LINKER:/nodefaultlib"
+)
+
+x64dbg_add_test(
     NAME analysis_oracle
     TARGET_COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/GS->" "$<$<CXX_COMPILER_ID:MSVC>:/GR->" "$<$<CXX_COMPILER_ID:MSVC>:/Zl>"
     TARGET_LINK_LIBRARIES kernel32
@@ -209,5 +219,33 @@ x64dbg_add_test(
 )
 
 x64dbg_add_membp_test()
+
+# Debuggee for src/headless/tests/run_smoke.py: --hide and crash handling.
+x64dbg_add_test(NAME antidebug_probe)
+
+# Plugin and debuggee for src/headless/tests/serve_smoke.py: what plugins need
+# from the headless host (menus, commands, callbacks, reference view, prompts).
+x64dbg_add_test(NAME plugin_compat)
+
+# Optional. Loaded only when the DLL is placed in the headless plugins directory.
+# It is not part of analyze's critical path.
+add_library(decompiler_slot SHARED "${CMAKE_CURRENT_LIST_DIR}/decompiler_slot/plugin.cpp")
+target_include_directories(decompiler_slot PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/dbg"
+    "${PROJECT_SOURCE_DIR}/src/bridge"
+)
+target_link_libraries(decompiler_slot PRIVATE bridge dbg)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_link_libraries(decompiler_slot PRIVATE "${PROJECT_SOURCE_DIR}/src/dbg/jansson/jansson_x64.lib")
+else()
+    target_link_libraries(decompiler_slot PRIVATE "${PROJECT_SOURCE_DIR}/src/dbg/jansson/jansson_x86.lib")
+endif()
+x64dbg_apply_test_defaults(decompiler_slot)
+set_target_properties(decompiler_slot PROPERTIES
+    PREFIX ""
+    SUFFIX "${X64DBG_TEST_PLUGIN_SUFFIX}"
+    OUTPUT_NAME "decompiler_slot"
+)
+x64dbg_set_output_dir(decompiler_slot "${X64DBG_TEST_OUTPUT_DIR}")
 
 # random_dll intentionally remains excluded while its scaffold stays disabled.

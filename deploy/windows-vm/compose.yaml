@@ -1,0 +1,46 @@
+# A Windows VM (QEMU/KVM in a Linux container, dockur/windows) running
+# "headless serve", for platforms that drive x64dbg over the network, such as
+# a sandbox gateway. See README.md before the first start.
+#
+#   scripts/stage.sh /path/to/x64dbg_headless/bin   # copy the build and a token into oem/
+#   docker compose up -d                           # first start installs Windows (long)
+#
+# Pin the image by digest once a version is validated: image: docker.io/dockurr/windows@sha256:...
+services:
+  x64dbg-vm:
+    image: docker.io/dockurr/windows
+    container_name: x64dbg-vm
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "6G"
+      CPU_CORES: "4"
+      DISK_SIZE: "64G"
+      USERNAME: "analyst"
+      PASSWORD: "${X64DBG_VM_PASSWORD:?set X64DBG_VM_PASSWORD}"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./storage:/storage
+      - ./oem:/oem:ro
+      # Offline install: put a Windows ISO here and uncomment (VERSION is then ignored).
+      # - ./windows.iso:/custom.iso:ro
+    ports:
+      # Web console for installation and troubleshooting, on the host's loopback only.
+      - "127.0.0.1:8006:8006"
+    expose:
+      # headless serve inside the VM; reachable by containers on "analysis".
+      - "7700"
+    networks:
+      - analysis
+    restart: unless-stopped
+    stop_grace_period: 2m
+
+networks:
+  # No route out: the sample can reach nothing but this network. The first
+  # start downloads Windows unless /custom.iso is supplied: run that start
+  # on a network with egress (compose.provision.yaml), then use this one.
+  analysis:
+    internal: true

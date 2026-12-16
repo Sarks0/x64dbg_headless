@@ -5,7 +5,10 @@
  */
 
 #include "memory.h"
+#include "memoryprovider.h"
+#include "console.h"
 #include "debugger.h"
+#include "TitanEngine/TitanEngine.h"
 #include "patches.h"
 #include "threading.h"
 #include "thread.h"
@@ -20,6 +23,75 @@
 #define ROUND_TO_PAGES(Size)    (((ULONG_PTR)(Size) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
 
 static ULONG fallbackCookie = 0;
+static bool IgnoreThisRead(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, SIZE_T nSize, SIZE_T* lpNumberOfBytesRead);
+static IMemoryProvider* gProvider = nullptr;
+static ProcessMemoryProvider gProcessProvider;
+
+IMemoryProvider* MemGetProvider()
+{
+    return gProvider ? gProvider : &gProcessProvider;
+}
+
+void MemSetProvider(IMemoryProvider* provider)
+{
+    gProvider = provider;
+}
+
+// The installed provider in static mode, otherwise null. Live sessions take the
+// original ReadProcessMemory/VirtualQueryEx code with the caller's process handle,
+// so their behavior does not change.
+static IMemoryProvider* staticProvider()
+{
+    return gProvider && gProvider->mode() == ProviderMode::Static ? gProvider : nullptr;
+}
+
+bool MemHasStaticProvider()
+{
+    return gProvider && gProvider->mode() == ProviderMode::Static;
+}
+
+bool MemRejectStaticExecution()
+{
+    if(!MemHasStaticProvider())
+        return false;
+    dputs(QT_TRANSLATE_NOOP("DBG", "Static mode does not execute the target."));
+    return true;
+}
+
+bool ProcessMemoryProvider::read(duint addr, void* dest, duint size, duint* bytesRead)
+{
+    SIZE_T local = 0;
+    if(!fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    if(IgnoreThisRead(fdProcessInfo->hProcess, (LPVOID)addr, dest, (SIZE_T)size, &local))
+    {
+        if(bytesRead)
+            *bytesRead = (duint)local;
+        return true;
+    }
+    bool ok = MemoryReadSafe(fdProcessInfo->hProcess, (LPVOID)addr, dest, (SIZE_T)size, &local);
+    if(bytesRead)
+        *bytesRead = (duint)local;
+    return ok;
+}
+
+bool ProcessMemoryProvider::write(duint addr, const void* src, duint size, duint* bytesWritten)
+{
+    SIZE_T local = 0;
+    if(!fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    bool ok = MemoryWriteSafe(fdProcessInfo->hProcess, (LPVOID)addr, src, (SIZE_T)size, &local);
+    if(bytesWritten)
+        *bytesWritten = (duint)local;
+    return ok;
+}
+
+bool ProcessMemoryProvider::query(duint addr, MEMORY_BASIC_INFORMATION* info)
+{
+    if(!info || !fdProcessInfo || !fdProcessInfo->hProcess)
+        return false;
+    return VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)addr, info, sizeof(*info)) != 0;
+}
 std::map<Range, MEMPAGE, RangeCompare> memoryPages;
 bool bListAllPages = false;
 bool bQueryWorkingSet = false;
@@ -52,7 +124,10 @@ static std::vector<MEMPAGE> QueryMemPages()
         MEMORY_BASIC_INFORMATION mbi;
         memset(&mbi, 0, sizeof(mbi));
 
-        numBytes = VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)pageStart, &mbi, sizeof(mbi));
+        if(auto* provider = staticProvider())
+            numBytes = provider->query(pageStart, &mbi) ? sizeof(mbi) : 0;
+        else
+            numBytes = VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)pageStart, &mbi, sizeof(mbi));
 
         // Only allow pages that are committed/reserved (exclude free memory)
         if(mbi.State != MEM_FREE)
@@ -60,7 +135,10 @@ static std::vector<MEMPAGE> QueryMemPages()
             auto bReserved = mbi.State == MEM_RESERVE; //check if the current page is reserved.
             auto bPrevReserved = pages.size() ? pages.back().mbi.State == MEM_RESERVE : false; //back if the previous page was reserved (meaning this one won't be so it has to be added to the map)
             // Only list allocation bases, unless if forced to list all
-            if(bListAllPages || bReserved || bPrevReserved || allocationBase != duint(mbi.AllocationBase))
+            // A static image already returns one region per section. Merging
+            // adjacent commits would glue an executable page to the next
+            // section and cfanal would decode that section as code.
+            if(bListAllPages || bReserved || bPrevReserved || allocationBase != duint(mbi.AllocationBase) || MemHasStaticProvider())
             {
                 // Set the new allocation base page
                 allocationBase = duint(mbi.AllocationBase);
@@ -80,7 +158,7 @@ static std::vector<MEMPAGE> QueryMemPages()
                 {
                     // Module lookup failed; check if it's a file mapping
                     wchar_t szMappedName[sizeof(curPage.info)] = L"";
-                    if((mbi.Type == MEM_MAPPED) &&
+                    if(!MemHasStaticProvider() && (mbi.Type == MEM_MAPPED) &&
                             (GetMappedFileNameW(fdProcessInfo->hProcess, mbi.AllocationBase, szMappedName, MAX_MODULE_SIZE) != 0))
                     {
                         auto bFileNameOnly = false; //TODO: setting for this
@@ -231,7 +309,10 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
             if(pageBase == modBase)
             {
                 MEMPAGE headerPage = {};
-                VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)modBase, &headerPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
+                if(auto* provider = staticProvider())
+                    provider->query(modBase, &headerPage.mbi);
+                else
+                    VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)modBase, &headerPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
                 headerPage.mbi.RegionSize = std::min(sections.front().addr - modBase, pageSize);
                 strcpy_s(headerPage.info, currentPage.info);
                 newPages.push_back(headerPage);
@@ -244,7 +325,10 @@ static void ProcessFileSections(std::vector<MEMPAGE> & pageVector, std::vector<S
                 if(section.addr >= pageBase && section.addr + section.size <= pageBase + currentPage.mbi.RegionSize)
                 {
                     MEMPAGE sectionPage = {};
-                    VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)section.addr, &sectionPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
+                    if(auto* provider = staticProvider())
+                        provider->query(section.addr, &sectionPage.mbi);
+                    else
+                        VirtualQueryEx(fdProcessInfo->hProcess, (LPCVOID)section.addr, &sectionPage.mbi, sizeof(MEMORY_BASIC_INFORMATION));
                     sectionPage.mbi.BaseAddress = (PVOID)section.addr;
                     sectionPage.mbi.RegionSize = section.size;
                     sprintf_s(sectionPage.info, " \"%s\"", section.name);
@@ -495,12 +579,16 @@ void MemUpdateMap()
     // First gather all possible pages in the memory range
     std::vector<MEMPAGE> pageVector = QueryMemPages();
 
-    // Process file sections
+    // Process file sections. A static provider already returns one region per
+    // section, so splitting those pages again reports a mismatch.
     std::vector<String> errors;
-    ProcessFileSections(pageVector, errors);
+    if(!MemHasStaticProvider())
+        ProcessFileSections(pageVector, errors);
 
-    // Get a list of threads for information about Kernel/PEB/TEB/Stack ranges
-    ProcessSystemPages(pageVector);
+    // Get a list of threads for information about Kernel/PEB/TEB/Stack ranges.
+    // A static image has no process, PEB, or threads.
+    if(!MemHasStaticProvider())
+        ProcessSystemPages(pageVector);
 
     // Convert the vector to a map
     EXCLUSIVE_ACQUIRE(LockMemoryPages);
@@ -597,6 +685,14 @@ bool MemoryReadSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, 
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
 #endif
+    if(auto* provider = staticProvider())
+    {
+        duint read = 0;
+        bool ok = provider->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
+        if(lpNumberOfBytesRead)
+            *lpNumberOfBytesRead = read;
+        return ok;
+    }
     if(IgnoreThisRead(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead))
         return true;
     return MemoryReadSafe(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead);
@@ -626,7 +722,8 @@ bool MemRead(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfBytesRe
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        auto readSuccess = MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto readSuccess = MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
             break;
@@ -650,6 +747,14 @@ bool MemReadUnsafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPVOID lpBuffer, S
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
+    if(MemHasStaticProvider())
+    {
+        duint read = 0;
+        bool ok = MemGetProvider()->read((duint)lpBaseAddress, lpBuffer, (duint)nSize, &read);
+        if(lpNumberOfBytesRead)
+            *lpNumberOfBytesRead = read;
+        return ok;
+    }
     if(IgnoreThisRead(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead))
         return true;
     return !!ReadProcessMemory(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesRead);
@@ -676,7 +781,8 @@ bool MemReadUnsafe(duint BaseAddress, void* Buffer, duint Size, duint* NumberOfB
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        auto readSuccess = MemReadUnsafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto readSuccess = MemReadUnsafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead);
         *NumberOfBytesRead += bytesRead;
         if(!readSuccess)
             break;
@@ -700,6 +806,14 @@ static bool MemoryWriteSafePage(HANDLE hProcess, LPVOID lpBaseAddress, LPCVOID l
     auto base = duint(lpBaseAddress);
     if(nSize > PAGE_SIZE - (base & (PAGE_SIZE - 1)))
         __debugbreak();
+    if(auto* provider = staticProvider())
+    {
+        duint written = 0;
+        bool ok = provider->write((duint)lpBaseAddress, lpBuffer, (duint)nSize, &written);
+        if(lpNumberOfBytesWritten)
+            *lpNumberOfBytesWritten = written;
+        return ok;
+    }
     return MemoryWriteSafe(hProcess, lpBaseAddress, lpBuffer, nSize, lpNumberOfBytesWritten);
 }
 
@@ -724,7 +838,8 @@ bool MemWrite(duint BaseAddress, const void* Buffer, duint Size, duint* NumberOf
     while(writeSize)
     {
         SIZE_T bytesWritten = 0;
-        auto writeSuccess = MemoryWriteSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, writeSize, &bytesWritten);
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
+        auto writeSuccess = MemoryWriteSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, writeSize, &bytesWritten);
         *NumberOfBytesWritten += bytesWritten;
         if(!writeSuccess)
             break;
@@ -1120,7 +1235,8 @@ bool MemReadDumb(duint BaseAddress, void* Buffer, duint Size)
     while(readSize)
     {
         SIZE_T bytesRead = 0;
-        if(!MemoryReadSafePage(fdProcessInfo->hProcess, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
+        HANDLE process = MemHasStaticProvider() ? nullptr : fdProcessInfo->hProcess;
+        if(!MemoryReadSafePage(process, (PVOID)(BaseAddress + offset), (PBYTE)Buffer + offset, readSize, &bytesRead))
             success = false;
         offset += readSize;
         requestedSize -= readSize;

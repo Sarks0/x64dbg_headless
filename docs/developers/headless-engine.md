@@ -116,7 +116,7 @@ Basic blocks are not in the database. `ControlFlowAnalysis` keeps them in `mBloc
 
 ## JSON export
 
-Schema name: `x64dbg-headless/1`. One file per module. Addresses are hex strings in the `module.base` address space. Consumers subtract `module.base` to get the RVAs the golden tests compare. `mode` is `static` or `suspended`.
+Schema name: `x64dbg-headless/1`. One file per module. Addresses are hex strings in the `module.base` address space. Consumers subtract `module.base` to get the RVAs the golden tests compare. `mode` is `static`, `suspended`, or `dynamic`: the live image of a sample paused by `run --analysis-out`, after its own code has run.
 
 `functions` are the ranges `FunctionAdd` stored. `blocks` and `edges` come from `mBlocks`: `left` and `right` are the two successor starts (zero means none). `xrefs` of `target_kind: import` carry `dll` and `symbol` and do not claim the IAT slot holds a resolved pointer. `source` names the pass that produced the record (`cfanal`, `analxrefs`, `refstr`, and so on).
 
@@ -171,6 +171,7 @@ x64dbg-headless analyze --file <path> [--base 0x...] [--mode static|suspended|au
                         [--script post.x64dbg] [--db <path>] [--out report.json]
 x64dbg-headless export  --db <path> --format json
 x64dbg-headless script  --db <path> --script <file>
+x64dbg-headless run     --file <sample> [--timeout <seconds>] ...   (see Batch run below)
 ```
 
 `analyze` selects the provider, file-backs `ModLoad`, runs the analysis commands over the module, optionally runs the script, saves the `.dd` when `--db` is set, and writes schema v1 when `--out` is set. `export` reopens a `.dd` and writes JSON. Blocks and edges are present when the database has them or when export reruns `cfanal` on a mapped image; a `.dd` saved by today's GUI has function ranges and no blocks, and the exporter omits `blocks` and `edges` in that case rather than inventing them. `script` reopens the database, runs the script, and can export again.
@@ -212,6 +213,200 @@ M8. Wine-hosted build of the Windows static headless binary, using `docs/COMPILE
 M9. An optional decompiler plugin behind the JSON export and `CB_SAVEDB`. No decompiler is named in the critical path.
 
 M1 and M2 are the patches to propose upstream, so later rebases of the fork stay small. The static mapper, the schema, and the batch subcommands are fork surface.
+
+## Dynamic analysis
+
+The static modes above describe a sample without running it. The end goal of this fork is dynamic analysis: an external malware-analysis application runs a sample under the debugger, with no GUI, inside a container. Static mode stays as the triage step before detonation and as the report format.
+
+`headless.exe` can already `init`, `run`, step, and set breakpoints, because it loads the full core. What it cannot do is be driven by another program. Its stdin protocol is free text, a failure prints `[FAIL] command failed` with no command identity, and debug events (pause, breakpoint, exception, module load, exit) reach the client only as log lines.
+
+### Environment
+
+The debug engines use the Win32 debug API, so the sample runs on Windows and the debugger runs beside it. The client application talks to the debugger over the network. The engine does not depend on which environment hosts that Windows:
+
+- a Windows VM packaged as a container (QEMU/KVM in a Linux container), with snapshot revert per sample
+- a Windows container on a Windows host, with Hyper-V isolation rather than process isolation (a shared kernel is not a boundary for hostile code)
+- Wine in a Linux container, for building and static runs; its debug API and fidelity are not sufficient for detonation
+
+The headless binary, the protocol, and the client library are the same in all three. The container target is chosen later.
+
+### Protocol
+
+One process, two front ends on one dispatcher, in the way `analyzeHeadless` is a front end on Ghidra's project and analyzers:
+
+- a live API: a long-running `headless.exe --serve` that accepts requests and pushes events
+- a batch CLI: `analyze` (static, above) and `run` (dynamic, below), implemented as a fixed sequence of the same requests
+
+Messages are JSON, one object per line. A transport carries lines: stdio first (the existing command thread), then TCP on a configured address or a named pipe. Requests carry an `id`; each gets exactly one response with that `id`. Events have no `id` and arrive in order.
+
+```json
+{"id": 7, "method": "cmd", "params": {"text": "bp kernel32.CreateFileW"}}
+{"id": 7, "ok": true, "result": {"value": "0x1"}, "log": ["Breakpoint at 00007FF8... set!"]}
+{"event": "paused", "reason": "breakpoint", "cip": "0x7ff8a1b2c3d0", "thread": 4120}
+{"event": "module_loaded", "name": "bcrypt.dll", "base": "0x7ff8a0000000"}
+{"event": "exited", "code": 0}
+```
+
+`cmd` runs any debugger command and returns its result variable and the log lines it produced. Typed methods cover what a client should not parse from logs: `launch`, `attach`, `go` / `pause` / `step`, `wait` (until paused, with a timeout), `read_memory` / `write_memory`, `registers`, `memmap`, `modules`, `dump_module`, `dump_region`, `export` (schema v1), and `shutdown`. Events come from the existing plugin callbacks (`CB_BREAKPOINT`, `CB_EXCEPTION`, `CB_LOADDLL`, `CB_CREATEPROCESS`, `CB_EXITPROCESS`, `CB_PAUSEDEBUG`, `CB_RESUMEDEBUG`), so the GUI build gains the same server as a plugin later.
+
+### Batch run
+
+```text
+x64dbg-headless run --file <sample> [--args "..."] [--pre <script>] [--post <script>]
+                    [--timeout <seconds>] [--hide] [--db <path>] [--out report.json]
+                    [--dump-dir <dir>] [--dump-limit <MiB>] [--analysis-out <file>]
+                    [--trace-api <module!function,...|@common>] [--trace-api-file <file>]
+                    [--trace-max-hits <n>] [--watchdog <seconds>]
+```
+
+The sequence follows `analyzeHeadless`: launch at the system breakpoint, run the pre-script (breakpoints, conditional logging, debugger hiding), continue until the process exits or the timeout, pause, run the post-script (dumps, final reads), save the `.dd`, write the report, and terminate the process tree. The report is schema v1 plus a `dynamic` object: the event log, breakpoint hit counts, modules loaded at runtime, and the dump files written.
+
+Exit codes extend the static ones: 0 success, 1 analysis failure, 2 script failure, 3 the file or mode cannot be opened, 4 the timeout fired (results are still written), 5 the debugger lost the process unexpectedly, 6 the watchdog had to end a stuck run (D4).
+
+#### What D2 implements
+
+`--file`, `--args`, `--pre`, `--post`, `--timeout` (whole seconds, default 60, at most 604800), `--db` and `--out`. `--hide` belongs to D4; the collection options are D3, below.
+
+- **Launch.** The sample starts suspended at the system breakpoint, as in `analyze --mode suspended`, with the command line from `--args`. A file that the loader would refuse for this build's architecture exits with 3 before anything is launched.
+- **Containment.** `CreateProcess` is called with `DEBUG_PROCESS`, so the new process does not run until the debug loop continues it. The run assigns that process handle to a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before that continue. Static-import `DllMain` therefore cannot `CreateProcess` a child outside the job. Every process the sample starts is killed at the end, and also if `headless.exe` itself dies. If the job cannot be set up, the process is terminated and the run fails closed with 3 instead of running uncontained. `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` stops children from raising error dialogs.
+- **Scripts.** The pre-script runs at the system breakpoint. Each line is one debugger command, as in `script`. While the sample runs, every stop (breakpoint or exception) is recorded and the sample is continued with `erun`, which hands exceptions to the sample's own handlers. To act at a breakpoint without stopping, use the breakpoint's log text, condition and command (`SetBreakpointLog`, `SetBreakpointCommand`, `SetBreakpointFastResume`). The post-script runs only when the timeout paused a live process; if the sample exited first there is nothing to script, and the report says `skipped`.
+- **Timeout.** At the deadline the run issues `pause`, retries once after 2.5 seconds, and gives up after 6 seconds (`paused_at_end: false`). The policy is in `src/dbg/runpolicy.h`, with tests in `src/dbg/tests/runpolicy_test.cpp`.
+- **Database.** The session uses `--db` if given, otherwise a temporary file deleted afterwards. A database left next to a same-named sample by an earlier session is never loaded, so old breakpoints cannot fire.
+- **Ending.** On every path, including failures, the run lists the processes still in the job, stops the debug session (which saves the database), and terminates the job.
+
+#### Report
+
+`--out` writes schema `x64dbg-headless/run-1`:
+
+| Field | Meaning |
+|---|---|
+| `sample` | `path`, `sha256`, `arguments` |
+| `result` | `exited`, `crashed` (D4), `timeout`, `lost`, `pre_script_failed` or `watchdog` (D4) |
+| `exit_code` | The sample's exit code, when it exited |
+| `paused_at_end` | On a timeout, whether the pause succeeded |
+| `timeout_seconds`, `duration_ms` | The limit and the time from launch to the end of cleanup |
+| `continues`, `pause_requests` | How often the run resumed the sample and asked it to pause |
+| `pre_script`, `post_script` | `path` and `status`: `none`, `ok`, `failed` or `skipped` |
+| `database` | The `--db` path, when given |
+| `children_terminated` | `pid` and `image` of every other process still in the job at the end |
+| `events`, `events_truncated` | The event log, capped at 20000 entries |
+
+Events use the names and fields of the JSON protocol's events (`create_process`, `exit_process`, `create_thread`, `exit_thread`, `system_breakpoint`, `load_dll`, `unload_dll`, `debug_string`, `exception`, `breakpoint`), plus `t_ms`, milliseconds since launch. Addresses are lowercase hex strings.
+
+| `modules` | Modules seen during the run, from the event log: `name`, `path`, `base`, `size`, `main`, `loaded_t_ms`, `unloaded_t_ms` |
+| `collection` | With `--dump-dir` or `--analysis-out`: see D3 below |
+| `api_trace` | With `--trace-api` or `--trace-api-file`: see D3 below |
+| `crash` | When the sample crashed: see D4 below |
+| `watchdog_seconds`, `watchdog_fired` | The `--watchdog` value and whether it fired: see D4 below |
+| `hide` | With `--hide`: see D4 below |
+
+`src/headless/tests/run_smoke.py` checks, on Windows: a run to exit with dumps, a live analysis export and a traced call; a timeout with a dump; and a child process killed at the end.
+
+#### What D3 implements
+
+**Collection points.** With `--dump-dir` or `--analysis-out`, the run collects at two moments:
+
+- `exit`: a breakpoint on `ntdll!NtTerminateProcess` catches the sample ending itself (`ExitProcess`, `TerminateProcess(GetCurrentProcess())`, or a direct call). The first call with a NULL or current-process handle collects, while the address space is still intact, and the hook is removed. A call that terminates another process does not count. A sample that makes the system call itself, without going through ntdll, is not caught.
+- `timeout`: when the timeout paused a live process, after the post-script, so a post-script that runs the sample to an unpacked entry point is collected there.
+
+A sample that crashes is not collected.
+
+**Dumps** (`--dump-dir`, created if missing). Each collection writes:
+
+- every committed region outside image sections that is executable, or that starts with a PE header (`kind: region`): unpacked or injected code, and payloads waiting to be mapped;
+- the main module and every module loaded from outside the Windows directory (`kind: module`), as their in-memory image, not the file on disk.
+
+Files are named `<reason>_<kind>_<base>[_<module>].bin`. Unreadable pages are written as zeros and counted in `unreadable_bytes`. `--dump-limit` caps the total (default 512 MiB); one region or module is capped at 256 MiB. Anything over a cap is listed with `skipped: item_limit` or `total_limit` and no file.
+
+**Live analysis** (`--analysis-out`). At each collection point the run reruns `cfanal` and `analxrefs` over the main module in memory and writes schema `x64dbg-headless/1` with `mode: dynamic`. The last collection wins. This sees code that a packer restored into the main module; code in a separate private region is in the dumps instead.
+
+**API tracing** (`--trace-api`, `--trace-api-file`). Each entry is `module!function` (or `module:function`, or `module!#ordinal`), comma-separated or one per line in the file, where `#` starts a comment. `@common` adds a preset of ntdll process, thread, memory, file, registry and mutex calls, `GetProcAddress`, `IsDebuggerPresent`, and the Winsock, DNS, WinINet, WinHTTP and URLMon calls a downloader makes; the list is in `src/dbg/runcollect.h`. A bad entry exits with 3 before launch.
+
+Each API gets a software breakpoint with break condition `0`, so the core records the hit and resumes without pausing the sample. APIs in modules that are already loaded are set after the pre-script; the rest are set as their module loads. A breakpoint the user already set at the same address is left alone (`status: conflict`). After `--trace-max-hits` hits (default 1000) an API's breakpoint is disabled (`limit_reached: true`), which keeps a hot API from slowing the sample down.
+
+Each call records the time, thread, return address and the first four integer arguments (`rcx`, `rdx`, `r8`, `r9` on x64, the stack on x86). An argument that points at something recognisable gets a `text`: an `OBJECT_ATTRIBUTES` or `UNICODE_STRING` name, a UTF-16 or ANSI string, or an IPv4 `sockaddr`. The decoding is heuristic and never trusted for anything but display. Calls are capped at 50000 (`calls_truncated`).
+
+The breakpoints are int3 patches in the sample's own memory, so a sample that checks its code or the API prologues for `0xCC` can see them. Hiding is D4.
+
+`collection`:
+
+| Field | Meaning |
+|---|---|
+| `dump_dir`, `dump_bytes` | The directory and the bytes written |
+| `dumps` | `reason`, `kind`, `base`, `size`, then `file`, `sha256`, `unreadable_bytes` or `skipped`; regions add `type`, `protect`, `pe_header`; modules add `module`, `path`, `main` |
+| `exit_hook`, `collected_at_exit` | Whether the hook was set and whether it fired |
+| `analysis` | `path`, `reason` and `status`: `ok`, `analysis_failed` or `write_failed` |
+
+`api_trace`:
+
+| Field | Meaning |
+|---|---|
+| `max_hits_per_api` | The `--trace-max-hits` value |
+| `apis` | `api`, `status` (`set`, `pending` when the module never loaded, `unresolved`, `conflict`, `duplicate` when another entry resolved to the same address, `failed`), `address`, `hits`, `limit_reached` |
+| `calls`, `calls_truncated` | `api`, `address`, `t_ms`, `tid`, `return`, `args` (`value` and optional `text`) |
+
+#### What D4 implements
+
+**Crashes.** When the sample raises an exception it does not handle, the core stops at the last-chance exception. Continuing from there re-runs the faulting instruction, so before D4 a crashing sample spun until the timeout. Now the run records the exception in `crash` (`code`, `address`, `t_ms`), collects (`reason: crash`) while the memory is still intact, and passes the exception to the sample, which ends as it would without a debugger. `result` is `crashed` and the exit status is 0: the run completed. A client of the JSON protocol does the same with `cmd con 1` and then `cmd erun` (see `headless-protocol.md`).
+
+**Watchdog** (`--watchdog`, default 300 seconds, 10 to 86400). The whole run, from launch to the report, gets `--timeout` plus `--watchdog` seconds. Past that, a watchdog thread terminates the process tree, which unblocks a debug loop that is waiting on the sample. If the run then finishes, its report has `result: watchdog` and `watchdog_fired: true`, and the exit status is 6. If it is still stuck 30 seconds later, the watchdog writes a minimal report (`complete: false`) and terminates `headless.exe` with 6. A run that is already writing its report is never interrupted by a second writer. The watchdog covers a stuck `stop`, a pre- or post-script that never returns, and analysis that takes too long; collection time counts against it.
+
+**Elevation.** A sample whose manifest requires administrator rights used to make the core ask, in a message box, whether to restart as administrator; nobody can answer that in headless mode, so the run hung. Headless now answers no, logs that the executable requires elevation, and the run fails with 3. Run `headless.exe` elevated for such samples (a Windows container's default `ContainerAdministrator` account is elevated).
+
+**Hiding** (`--hide`). Applied at the system breakpoint, before the pre-script, so the sample's first instruction already sees it:
+
+- The PEB: `BeingDebugged`, the heap flags in `NtGlobalFlag`, and the process heap's `Flags` and `ForceFlags`, in the native PEB and the WoW64 one. This is the existing `HideDebugger` command.
+- `_NO_DEBUG_HEAP=1` is set in `headless.exe`'s environment while the sample is created, so the sample inherits it and the loader does not switch on the debug heap. That relies on the debug engine creating the process without its own environment block; it has not been checked on Windows.
+- `NtQueryInformationProcess` on the sample itself for `ProcessDebugPort`, `ProcessDebugObjectHandle` and `ProcessDebugFlags` returns what a process with no debugger gets: no port, `STATUS_PORT_NOT_SET`, and `NoDebugInherit`. `CheckRemoteDebuggerPresent` goes through the first of these. Other classes, other processes, and wrong buffer lengths reach the real call.
+- `NtSetInformationThread(ThreadHideFromDebugger)` on a thread of the sample is skipped and reports success. A real hide would stop the debugger seeing that thread, and a breakpoint the thread then hits (the exit hook, a trace) would kill the sample. `NtQueryInformationThread(ThreadHideFromDebugger)` then answers TRUE for that thread, as it would after a real hide.
+- `STATUS_INVALID_HANDLE` and `STATUS_HANDLE_NOT_CLOSABLE`, which a debugged process raises when it closes a bad handle and a normal process does not, are swallowed without stopping.
+
+The three calls are answered from non-pausing breakpoints at their first instruction: the run writes the output and return length, sets the return value, and returns to the caller without running the function. The logic for what to answer is in `src/dbg/runhide.h`, with tests in `src/dbg/tests/runhide_test.cpp`.
+
+What `--hide` does not hide: the int3 bytes of its own hooks, the exit hook and traces (a sample that reads ntdll's prologues sees them); timing differences (`rdtsc`, `GetTickCount`, `QueryPerformanceCounter`); the parent process (`headless.exe`); debug object counts from `NtQueryObject`; and system calls made without going through ntdll.
+
+The report's `hide`:
+
+| Field | Meaning |
+|---|---|
+| `peb` | Whether the PEB flags were cleared |
+| `no_debug_heap` | Whether `_NO_DEBUG_HEAP` was set for the launch |
+| `swallowed_exceptions` | The exception codes swallowed |
+| `hooks` | `api`, `status` (as for `api_trace`), `hits`, and `answered`: calls answered without running them |
+| `threads_hide_skipped` | Threads whose hide request was skipped |
+
+`src/tests/antidebug_probe/target.cpp` is a debuggee whose exit code is a bitmask of the checks above that saw a debugger; `run_smoke.py` expects nonzero without `--hide` and zero with it, and uses the same probe's `crash` mode for the crash path.
+
+### Milestones
+
+D1. JSON-lines protocol over stdio in `src/headless`: request ids, `cmd` with captured log lines and result, and pushed events from the plugin callbacks. The existing text protocol stays the default for the test runner. Implemented as `headless.exe -json`; the reference is `headless-protocol.md`.
+
+D2. `run` batch subcommand with `--timeout`, process-tree termination on every exit path, and the exit codes above. Implemented; not yet run on Windows.
+
+D3. Collection: module and region dumps, API tracing, and a live analysis export. Implemented; not yet run on Windows.
+
+D4. Hardening: debugger hiding (PEB flags, NtQueryInformationProcess, timing), a server that survives a debuggee crash, and a watchdog that kills a stuck debug loop. Implemented for `run` (timing is not hidden); not yet run on Windows.
+
+D5. `headless serve`: TCP and named-pipe transports, plugins hosted with no GUI, file transfer and runs over the protocol, a Python client library, an installer for a bare Windows machine, and a recipe for a Windows VM in a Linux container. Implemented; see `headless-serve.md`.
+
+
+### What D5 implements
+
+Two deployments:
+
+- a bare Windows machine or VM, where a client drives x64dbg through a plugin with its own listener (an MCP bridge, for example);
+- a platform that runs everything in Linux containers, where Windows code needs a Windows VM inside a container.
+
+Both use `headless serve`, documented in `headless-serve.md`:
+
+- **Background mode:** serve does not depend on standard input. It loads plugins, logs to a file, and stops on `serve --stop`, the protocol's `shutdown`, or a console control event.
+- **Transports:** TCP and named pipes, one client at a time, with an optional token. Listen policy: no wildcard addresses; anything that is not loopback needs a token and `--allow-remote`.
+- **Files and runs:** with `--workdir`, `put_file`, `get_file` and `list_files` move samples and results. `run` starts `headless run` in a child process inside a kill-on-close job and answers with its report and file list.
+- **Plugin compatibility:** GUI requests that plugins make get sensible answers: menu ids, the reference view as a table, "no" to prompts. The `references` method reads the reference view.
+- **Batch commands skip plugins** unless given `--load-plugins`, so a run does not start a second copy of a plugin's listener.
+- **Packaging:** `clients/python`, `deploy/windows/install-headless.ps1` (bare machine, optional logon task), and `deploy/windows-vm` (dockur/windows compose file, unattended setup, snapshot reset).
+
+How a platform schedules and resets those VMs is the platform's business; `deploy/windows-vm` shows one container and a disk reset.
 
 ## Risks
 

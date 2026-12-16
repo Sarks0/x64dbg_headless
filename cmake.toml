@@ -67,6 +67,8 @@ clang-any.compile-options = ["-Wno-self-assign-field"]
 type = "shared"
 sources = [
     "src/dbg/*.cpp",
+    "src/headless/workdir.cpp",
+    "src/headless/workdir.h",
     "src/dbg/*.c",
     "src/dbg/*.h",
     "src/dbg/analysis/*.cpp",
@@ -93,6 +95,7 @@ private-link-libraries = [
     "Ws2_32",
     "Wininet",
     "Iphlpapi",
+    "bcrypt",
 ]
 x86.private-link-libraries = [
     "src/dbg/dbghelp/dbghelp_x86.lib",
@@ -264,6 +267,8 @@ sources = [
 ]
 link-libraries = [
     "::bridge",
+    "ws2_32",
+    "advapi32",
 ]
 msvc.link-options = [
     "/LARGEADDRESSAWARE",

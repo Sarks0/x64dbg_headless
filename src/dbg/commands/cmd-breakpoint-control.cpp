@@ -62,6 +62,8 @@ static bool cbDisableAllBreakpoints(const BREAKPOINT* bp)
 // Software breakpoints
 bool cbDebugSetBPX(int argc, char* argv[]) //bp addr [,name [,type]]
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     char argaddr[deflen] = "";
@@ -390,6 +392,8 @@ static bool cbDisableAllHardwareBreakpoints(const BREAKPOINT* bp)
 
 bool cbDebugSetHardwareBreakpoint(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;
@@ -687,6 +691,8 @@ static bool cbDisableAllMemoryBreakpoints(const BREAKPOINT* bp)
 
 bool cbDebugSetMemoryBpx(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;
@@ -758,6 +764,8 @@ bool cbDebugSetMemoryBpx(int argc, char* argv[])
 
 bool cbDebugSetMemoryRangeBpx(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 3))
         return false;
 

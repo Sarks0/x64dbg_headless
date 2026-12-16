@@ -3,11 +3,11 @@
 #include <Bridge.h>
 #include <ElfBug/api/elfbug_api.h>
 #include <QHash>
+#include <QStringList>
 #include <QThread>
 #include <QVector>
 #include <RegisterContext.h>
 #include <atomic>
-#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -41,10 +41,23 @@ struct DbgMemoryPage
     ElfBugParty party = ElfBugParty_User;
     QString perms;
     QString section;
+    QString sections;
     QString info;
 };
 
 Q_DECLARE_METATYPE(QVector<DbgMemoryPage>)
+
+struct DbgBreakpointInfo
+{
+    duint address = 0;
+    ElfBugBreakpointType type = ElfBugBreakpoint_Software;
+    bool enabled = true;
+    uint32_t hitCount = 0;
+    QString module;
+    QString name;
+};
+
+Q_DECLARE_METATYPE(QVector<DbgBreakpointInfo>)
 
 class QTimer;
 
@@ -61,30 +74,46 @@ public:
     bool getRange(duint addr, duint & base, duint & size) override;
     bool isCodePtr(duint addr) override;
     bool isValidPtr(duint addr) override;
+    bool readRegister(const char* name, duint & value) override;
     bool writeRegister(const char* name, duint value) override;
     bool modBaseFromAddr(duint addr, duint & base) override;
     bool modNameFromAddr(duint addr, char* buf, duint bufSize, bool extension) override;
+    bool modBaseFromName(const char* name, duint & base) override;
+    int modPartyFromAddr(duint addr) override;
+    bool labelFromAddr(duint addr, char* buf, duint bufSize) override;
+    bool symbolFromAddr(duint addr, DbgSymbolInfo & out) override;
+    bool symbolFromName(const char* expr, duint & addr) override;
 
-    bool loadEngine();
     // Re-reads [Signals] Filters; a missing key restores the defaults.
     void reloadSignalFilters();
-    bool launch(const char* path);
+    bool launch(const char* path, const QStringList & args = {});
     bool attach(pid_t pid);
     bool detach();
     [[nodiscard]] static std::vector<ElfBugProcessInfo> enumProcesses();
     void start();
-    void run();
-    void stepInto();
-    void stepOver();
+    bool run();
+    bool stepInto();
+    bool stepOver();
     void pause();
     bool stop();
 
     [[nodiscard]] bool isActive() const;
     [[nodiscard]] bool isPaused() const;
-    [[nodiscard]] bool isEngineLoaded() const { return mDebugger != nullptr; }
+    [[nodiscard]] std::vector<ElfBugModuleInfo> moduleList() const;
+    [[nodiscard]] std::vector<ElfBugModuleSymbol> moduleSymbols(duint modBase) const;
+    [[nodiscard]] int lastSignal() const { return mLastSignal.load(std::memory_order_relaxed); }
 
     bool toggleBreakpoint(duint addr);
+    bool deleteBreakpoint(duint addr);
+    bool setBreakpointEnabled(duint addr, bool enabled);
+    bool resetBreakpointHitCount(duint addr);
+    // Empty name clears the label.
+    bool setBreakpointName(duint addr, const QString & name);
+    void setAllBreakpointsEnabled(bool enabled);
+    void deleteAllBreakpoints();
     [[nodiscard]] bool hasBreakpoint(duint addr) const;
+    [[nodiscard]] bool isBreakpointEffective(duint addr) const;
+    void setBreakpointListVisible(bool visible);
     void setThreadListVisible(bool visible);
     bool switchThread(pid_t tid);
 
@@ -94,7 +123,7 @@ public:
     void setAllThreadsSuspended(bool suspended);
     // Call from the GUI thread; while visible, the map also refreshes on a timer when the target runs.
     void setMemoryMapVisible(bool visible);
-    void setMemoryMapSectionView(bool sectionView);
+    bool setMemoryMapSectionView(bool sectionView);
     void scheduleMemoryMapRefresh();
     // Writes [start, start + size) to path on the worker, unreadable pages as zeros like Windows savedata; the outcome goes to the log.
     void dumpMemory(duint start, duint size, const QString & path);
@@ -112,6 +141,11 @@ signals:
     void stopped(duint rip, const QString & reason);
     void threadsUpdated(const QVector<DbgThreadInfo> & threads, pid_t currentTid);
     void memoryMapUpdated(const QVector<DbgMemoryPage> & pages);
+    void breakpointsUpdated(const QVector<DbgBreakpointInfo> & breakpoints);
+    // Raised when breakpoints are added, removed, or toggled so Disassembly can repaint.
+    void breakpointsChanged();
+    // Raised when newly resolved ELF images/symbols become available for loaded modules.
+    void symbolsUpdated();
     void dumpProgress(duint done, duint total);
     void dumpFinished();
 
@@ -150,16 +184,22 @@ private:
     void scheduleRefresh(RefreshGate & gate, void (DbgAdapter::*refresh)());
     void refreshThreads();
     void scheduleThreadRefresh();
-
-    struct DumpJob;
+    void refreshBreakpoints();
+    void scheduleBreakpointRefresh();
+    void clearBreakpointNames();
 
     void refreshMemoryMap();
-    void dumpChunk(const std::shared_ptr<DumpJob> & job);
+    void scheduleSymbolResolve();
+    void resolveSymbols();
 
     ElfBugDebugger* mDebugger = nullptr;
-    duint mEntryPoint = 0;
+    std::atomic<int> mLastSignal{0};
+    std::atomic<bool> mUndecorateSymbols{true};
     RefreshGate mThreadListGate;
     RefreshGate mMemoryMapGate;
+    RefreshGate mBreakpointGate;
+    std::atomic<uint64_t> mSessionGeneration{0};
+    std::atomic<bool> mSymbolResolveQueued{false};
     std::atomic<bool> mMemoryMapSectionView{false};
     QTimer* mRunningMemoryMapTimer = nullptr;
     std::atomic<bool> mDumpCancelled{false};
@@ -168,4 +208,6 @@ private:
 
     std::mutex mThreadNameMutex;
     QHash<pid_t, QString> mThreadNames;
+    std::mutex mBreakpointNameMutex;
+    QHash<duint, QString> mBreakpointNames;
 };

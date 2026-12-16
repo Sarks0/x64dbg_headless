@@ -59,7 +59,7 @@ namespace
             if(entry.prefix ? section.startsWith(name) : section == name)
                 return MemoryMapView::tr(entry.content);
         }
-        return QString();
+        return {};
     }
 
     QString typeText(const ElfBugRegionType type)
@@ -74,6 +74,18 @@ namespace
             return QStringLiteral("PRV");
         }
     }
+
+    QString formatPageInfo(const DbgMemoryPage & page)
+    {
+        if(page.sections.isEmpty())
+            return page.info;
+        if(page.base == page.moduleBase && !page.info.isEmpty())
+            return page.info + QStringLiteral(", ") + page.sections;
+        QString text = QLatin1Char(' ') + page.sections;
+        if(!page.info.isEmpty())
+            text += QStringLiteral(", ") + page.info;
+        return text;
+    }
 }
 
 MemoryMapView::MemoryMapView(DbgAdapter* adapter, QWidget* parent)
@@ -81,8 +93,8 @@ MemoryMapView::MemoryMapView(DbgAdapter* adapter, QWidget* parent)
     , mAdapter(adapter)
 {
     const int charwidth = getCharWidth();
-    addColumnAt(8 + charwidth * 2 * sizeof(duint), tr("Address"), true, "", SortBy::AsHex);
-    addColumnAt(8 + charwidth * 2 * sizeof(duint), tr("Size"), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * 2 * static_cast<int>(sizeof(duint)), tr("Address"), true, "", SortBy::AsHex);
+    addColumnAt(8 + charwidth * 2 * static_cast<int>(sizeof(duint)), tr("Size"), true, "", SortBy::AsHex);
     addColumnAt(charwidth * 9, tr("Party"), true);
     addColumnAt(8 + charwidth * 32, tr("Info"), true, tr("Page Information"));
     addColumnAt(8 + charwidth * 28, tr("Content"), true, tr("Content of section"));
@@ -107,6 +119,14 @@ MemoryMapView::MemoryMapView(DbgAdapter* adapter, QWidget* parent)
     connect(this, &AbstractTableView::enterPressedSignal, this, &MemoryMapView::onFollow);
     connect(this, &AbstractStdTable::selectionChanged, this, &MemoryMapView::onSelectionChanged);
     connect(this, &AbstractStdTable::sortChangedSignal, this, &MemoryMapView::restoreSelection);
+    connect(Config(), &Configuration::guiOptionsUpdated, this, [this]
+    {
+        if(mAdapter->setMemoryMapSectionView(!ConfigBool("Engine", "ListAllPages")))
+        {
+            setSingleSelection(0);
+            setTableOffset(0);
+        }
+    });
 
     mAdapter->setMemoryMapSectionView(!ConfigBool("Engine", "ListAllPages"));
 }
@@ -118,17 +138,6 @@ void MemoryMapView::setupContextMenu()
     mGotoRipAction->setShortcutContext(Qt::WidgetShortcut);
     connect(mGotoRipAction, &QAction::triggered, this, &MemoryMapView::onGotoRip);
     addAction(mGotoRipAction);
-
-    mContextMenu = new QMenu(this);
-    mContextMenu->addAction(DIcon("processor64"), tr("Follow in &Disassembler"), this, &MemoryMapView::onFollowDisassembly);
-    mContextMenu->addAction(DIcon("dump"), tr("&Follow in Dump"), this, &MemoryMapView::onFollowDump);
-    mDumpMemoryAction = mContextMenu->addAction(DIcon("binary_save"), tr("&Dump Memory to File"), this, &MemoryMapView::onDumpMemory);
-    mSwitchViewAction = mContextMenu->addAction(DIcon("change-view"), QString(), this, &MemoryMapView::onSwitchView);
-    mContextMenu->addSeparator();
-    QMenu* gotoMenu = mContextMenu->addMenu(DIcon("goto"), tr("Go to"));
-    gotoMenu->addAction(mGotoRipAction);
-    mContextMenu->addSeparator();
-    mCopyMenu = mContextMenu->addMenu(DIcon("copy"), tr("&Copy"));
 }
 
 QString MemoryMapView::paintContent(QPainter* painter, duint row, duint col, int x, int y, int w, int h)
@@ -142,39 +151,51 @@ QString MemoryMapView::paintContent(QPainter* painter, duint row, duint col, int
             painter->fillRect(QRect(x, y, w, h), QBrush(mSelectionColor));
         painter->setPen(holdsRip ? ConfigColor("MemoryMapCipColor") : mTextColor);
         painter->drawText(QRect(x + 4, y, w - 4, h), Qt::AlignVCenter | Qt::AlignLeft, getCellContent(row, col));
-        return QString();
+        return {};
     }
 
     if(col == ColInfo)
     {
-        const QString text = StdIconTable::paintContent(painter, row, col, x, y, w, h);
-        const duint moduleBase = getCellUserdata(row, ColInfo);
-        const int split = moduleBase != 0 ? text.indexOf(QStringLiteral(" \"")) : -1;
-        if(split != -1)
+        QString text = StdIconTable::paintContent(painter, row, col, x, y, w, h);
+        const duint base = getCellUserdata(row, ColAddress);
+        const auto it = mPagesByBase.constFind(base);
+        if(it == mPagesByBase.constEnd() || it->moduleBase == 0)
+            return text;
+
+        const DbgMemoryPage & page = *it;
+        if(!page.sections.isEmpty())
         {
-            const int sectionsEnd = text.lastIndexOf(QLatin1Char('"')) + 1;
             RichTextPainter::List richText;
-            RichTextPainter::CustomRichText_t entry;
-            entry.flags = RichTextPainter::FlagColor;
             const auto add = [&](const QString & part, const QColor & color)
             {
                 if(part.isEmpty())
                     return;
+                RichTextPainter::CustomRichText_t entry;
+                entry.flags = RichTextPainter::FlagColor;
                 entry.text = part;
                 entry.textColor = color;
                 richText.push_back(entry);
             };
-            add(text.left(split), mTextColor);
-            add(text.mid(split, sectionsEnd - split), ConfigColor("MemoryMapSectionTextColor"));
-            add(text.mid(sectionsEnd), mTextColor);
+            const QColor sectionColor = ConfigColor("MemoryMapSectionTextColor");
+            if(page.base == page.moduleBase && !page.info.isEmpty())
+            {
+                add(page.info + QStringLiteral(", "), mTextColor);
+                add(page.sections, sectionColor);
+            }
+            else
+            {
+                add(QLatin1Char(' ') + page.sections, sectionColor);
+                if(!page.info.isEmpty())
+                    add(QStringLiteral(", ") + page.info, mTextColor);
+            }
             RichTextPainter::paintRichText(painter, x, y, w, h, 4, richText, mFontMetrics);
-            return QString();
+            return {};
         }
-        if(moduleBase != 0 && getCellUserdata(row, ColAddress) == moduleBase)
+        if(page.base == page.moduleBase)
         {
-            painter->setPen(ConfigColor(getCellUserdata(row, ColParty) == ElfBugParty_User ? "SymbolUserTextColor" : "SymbolSystemTextColor"));
+            painter->setPen(ConfigColor(page.party == ElfBugParty_User ? "SymbolUserTextColor" : "SymbolSystemTextColor"));
             painter->drawText(QRect(x + 4, y, w - 4, h), Qt::AlignVCenter | Qt::AlignLeft, text);
-            return QString();
+            return {};
         }
         return text;
     }
@@ -184,7 +205,7 @@ QString MemoryMapView::paintContent(QPainter* painter, duint row, duint col, int
         const QString text = StdIconTable::paintContent(painter, row, col, x, y, w, h);
         painter->setPen(ConfigColor("MemoryMapSectionTextColor"));
         painter->drawText(QRect(x + 4, y, w - 4, h), Qt::AlignVCenter | Qt::AlignLeft, text);
-        return QString();
+        return {};
     }
 
     return StdIconTable::paintContent(painter, row, col, x, y, w, h);
@@ -204,20 +225,28 @@ void MemoryMapView::hideEvent(QHideEvent* event)
 
 void MemoryMapView::onMemoryMapUpdated(const QVector<DbgMemoryPage> & pages)
 {
+    if(!mAdapter->isActive())
+    {
+        onSessionEnded();
+        return;
+    }
     const QString user = tr("User");
     const QString system = tr("System");
     const QIcon userIcon = DIcon("markasuser");
     const QIcon systemIcon = DIcon("markassystem");
+    mPagesByBase.clear();
+    mPagesByBase.reserve(pages.size());
     setRowCount(pages.size());
     for(int i = 0; i < pages.size(); ++i)
     {
         const auto & page = pages[i];
+        mPagesByBase.insert(page.base, page);
         const bool isSystem = page.party == ElfBugParty_System;
         setCellContent(i, ColAddress, ToPtrString(page.base), page.base);
         setCellContent(i, ColSize, ToPtrString(page.size), page.size);
         setCellContent(i, ColParty, isSystem ? system : user, page.party);
         setRowIcon(i, isSystem ? systemIcon : userIcon);
-        setCellContent(i, ColInfo, page.info, page.moduleBase);
+        setCellContent(i, ColInfo, formatPageInfo(page), page.moduleBase);
         setCellContent(i, ColContent, sectionContent(page.section));
         setCellContent(i, ColType, typeText(page.type));
         setCellContent(i, ColProtection, page.perms);
@@ -248,6 +277,11 @@ void MemoryMapView::selectAddress(const duint address)
 void MemoryMapView::onSessionEnded()
 {
     mRip = 0;
+    mSelectionStart = 0;
+    mSelectionCount = 0;
+    mSelectionAbove = 0;
+    mSelectPending = false;
+    mPagesByBase.clear();
     setRowCount(0);
     setSingleSelection(0);
     setTableOffset(0);
@@ -256,7 +290,10 @@ void MemoryMapView::onSessionEnded()
 
 void MemoryMapView::onFollow()
 {
-    if(mAdapter->isCodePtr(getCellUserdata(getInitialSelection(), ColAddress)))
+    const duint row = getInitialSelection();
+    if(row >= getRowCount())
+        return;
+    if(mAdapter->isCodePtr(getCellUserdata(row, ColAddress)))
         onFollowDisassembly();
     else
         onFollowDump();
@@ -279,6 +316,8 @@ void MemoryMapView::onFollowDump()
 void MemoryMapView::onDumpMemory()
 {
     QList<duint> rows = getSelection();
+    if(rows.empty())
+        return;
     std::sort(rows.begin(), rows.end(), [this](const duint a, const duint b)
     {
         return getCellUserdata(a, ColAddress) < getCellUserdata(b, ColAddress);
@@ -299,6 +338,8 @@ void MemoryMapView::onDumpMemory()
         }
         end = base + getCellUserdata(row, ColSize);
     }
+    if(end <= start)
+        return;
 
     char module[MAX_MODULE_SIZE] = "";
     QString prefix;
@@ -320,11 +361,15 @@ void MemoryMapView::onDumpMemory()
 
 void MemoryMapView::onDumpProgress(const duint done, const duint total)
 {
+    if(!mDumpProgress || total == 0)
+        return;
     mDumpProgress->setValue(static_cast<int>(done * kDumpSteps / total));
 }
 
 void MemoryMapView::onDumpFinished()
 {
+    if(!mDumpProgress)
+        return;
     mDumpProgress->deleteLater();
     mDumpProgress = nullptr;
 }
@@ -333,7 +378,8 @@ void MemoryMapView::onSwitchView()
 {
     const bool listAllPages = !ConfigBool("Engine", "ListAllPages");
     Config()->setBool("Engine", "ListAllPages", listAllPages);
-    Config()->writeBools();
+    BridgeSettingSetUint("Engine", "ListAllPages", listAllPages ? 1 : 0);
+    BridgeSettingFlush();
     setSingleSelection(0);
     setTableOffset(0);
     mAdapter->setMemoryMapSectionView(!listAllPages);
@@ -384,12 +430,20 @@ void MemoryMapView::onContextMenu(const QPoint & pos)
     if(!mAdapter->isActive() || !getRowCount())
         return;
 
-    mDumpMemoryAction->setEnabled(!mDumpProgress);
-    mSwitchViewAction->setText(ConfigBool("Engine", "ListAllPages") ? tr("Section &view") : tr("Region &view"));
-    mCopyMenu->clear();
-    setupCopyMenu(mCopyMenu);
-    mCopyMenu->menuAction()->setVisible(!mCopyMenu->actions().isEmpty());
-    mContextMenu->exec(mapToGlobal(pos));
+    QMenu menu(this);
+    menu.addAction(DIcon("processor64"), tr("Follow in &Disassembler"), this, &MemoryMapView::onFollowDisassembly);
+    menu.addAction(DIcon("dump"), tr("&Follow in Dump"), this, &MemoryMapView::onFollowDump);
+    menu.addAction(DIcon("binary_save"), tr("&Dump Memory to File"), this, &MemoryMapView::onDumpMemory)->setEnabled(!mDumpProgress);
+    menu.addAction(DIcon("change-view"),
+                   ConfigBool("Engine", "ListAllPages") ? tr("Section &view") : tr("Region &view"),
+                   this, &MemoryMapView::onSwitchView);
+    menu.addSeparator();
+    menu.addMenu(DIcon("goto"), tr("Go to"))->addAction(mGotoRipAction);
+    menu.addSeparator();
+    QMenu* copyMenu = menu.addMenu(DIcon("copy"), tr("&Copy"));
+    setupCopyMenu(copyMenu);
+    copyMenu->menuAction()->setVisible(!copyMenu->actions().isEmpty());
+    menu.exec(mapToGlobal(pos));
 }
 
 bool MemoryMapView::rowHolds(const duint row, const duint address)
