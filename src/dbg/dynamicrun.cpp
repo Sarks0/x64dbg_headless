@@ -17,6 +17,8 @@
 #include "sha256.h"
 #include "stringutils.h"
 
+#include <userenv.h>
+
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -854,6 +856,250 @@ void Watchdog::writeMinimalReport()
     json_decref(root);
 }
 
+// When the VM sets these, the sample is a standard batch account. InitDebugW
+// calls CreateProcessW inside TitanEngine, which this redirects for the launch
+// only. The sample gets its own environment, so it does not inherit the token
+// or the account password. TitanEngine itself is an upstream submodule and is
+// left unchanged.
+struct SampleAccount
+{
+    HANDLE token = nullptr;
+    HANDLE profile = nullptr;
+    HMODULE userenv = nullptr;
+    LPVOID environment = nullptr;
+    bool environmentOwned = false;
+    ULONG_PTR* importSlot = nullptr;
+    ULONG_PTR originalImport = 0;
+
+    using LoadUserProfileW_t = BOOL(WINAPI*)(HANDLE, PROFILEINFOW*);
+    using UnloadUserProfile_t = BOOL(WINAPI*)(HANDLE, HANDLE);
+    using CreateEnvironmentBlock_t = BOOL(WINAPI*)(LPVOID*, HANDLE, BOOL);
+    using DestroyEnvironmentBlock_t = BOOL(WINAPI*)(LPVOID);
+
+    ~SampleAccount()
+    {
+        disarm();
+        if(environment != nullptr)
+        {
+            if(environmentOwned)
+                HeapFree(GetProcessHeap(), 0, environment);
+            else if(userenv != nullptr)
+            {
+                auto destroy = (DestroyEnvironmentBlock_t)GetProcAddress(userenv, "DestroyEnvironmentBlock");
+                if(destroy != nullptr)
+                    destroy(environment);
+            }
+        }
+        if(profile != nullptr && userenv != nullptr)
+        {
+            auto unload = (UnloadUserProfile_t)GetProcAddress(userenv, "UnloadUserProfile");
+            if(unload != nullptr)
+                unload(token, profile);
+        }
+        if(token != nullptr)
+            CloseHandle(token);
+        if(userenv != nullptr)
+            FreeLibrary(userenv);
+    }
+
+    bool arm(String & error)
+    {
+        wchar_t user[256] = {};
+        wchar_t password[256] = {};
+        DWORD userLen = GetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_USER", user, _countof(user));
+        DWORD userError = GetLastError();
+        DWORD passLen = GetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_PASSWORD", password, _countof(password));
+        DWORD passError = GetLastError();
+        SetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_PASSWORD", nullptr);
+        bool userAbsent = userLen == 0 && userError == ERROR_ENVVAR_NOT_FOUND;
+        bool passwordAbsent = passLen == 0 && passError == ERROR_ENVVAR_NOT_FOUND;
+        bool haveUser = userLen > 0 && userLen < _countof(user);
+        bool havePassword = passLen > 0 && passLen < _countof(password);
+        if(userAbsent && passwordAbsent)
+        {
+            SecureZeroMemory(password, sizeof(password));
+            return true;
+        }
+        if(!haveUser || !havePassword)
+        {
+            SecureZeroMemory(password, sizeof(password));
+            error = "X64DBG_HEADLESS_SAMPLE_USER and X64DBG_HEADLESS_SAMPLE_PASSWORD must both be set, within 255 characters.";
+            return false;
+        }
+        if(!LogonUserW(user, L".", password, LOGON32_LOGON_BATCH, LOGON32_PROVIDER_DEFAULT, &token))
+        {
+            SecureZeroMemory(password, sizeof(password));
+            char message[180];
+            sprintf_s(message, "Could not log on the sample account (error %lu). It needs 'Log on as a batch job'.", GetLastError());
+            error = message;
+            return false;
+        }
+        SecureZeroMemory(password, sizeof(password));
+        if(!loadProfile(user, error) || !buildEnvironment(error) || !redirectCreateProcess(error))
+            return false;
+        return true;
+    }
+
+    void disarm()
+    {
+        if(importSlot != nullptr)
+        {
+            DWORD old = 0;
+            VirtualProtect(importSlot, sizeof(ULONG_PTR), PAGE_READWRITE, &old);
+            *importSlot = originalImport;
+            VirtualProtect(importSlot, sizeof(ULONG_PTR), old, &old);
+            importSlot = nullptr;
+        }
+        if(gActive == this)
+            gActive = nullptr;
+    }
+
+private:
+    static void enableLaunchPrivileges()
+    {
+        HANDLE processToken = nullptr;
+        if(!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &processToken))
+            return;
+        TOKEN_PRIVILEGES privileges = {};
+        privileges.PrivilegeCount = 2;
+        LookupPrivilegeValueW(nullptr, L"SeAssignPrimaryTokenPrivilege", &privileges.Privileges[0].Luid);
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        LookupPrivilegeValueW(nullptr, L"SeIncreaseQuotaPrivilege", &privileges.Privileges[1].Luid);
+        privileges.Privileges[1].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(processToken, FALSE, &privileges, 0, nullptr, nullptr);
+        CloseHandle(processToken);
+    }
+
+    bool loadProfile(const wchar_t* user, String & error)
+    {
+        userenv = LoadLibraryW(L"userenv.dll");
+        if(userenv == nullptr)
+        {
+            error = "Could not load userenv.dll.";
+            return false;
+        }
+        auto load = (LoadUserProfileW_t)GetProcAddress(userenv, "LoadUserProfileW");
+        if(load == nullptr)
+        {
+            error = "LoadUserProfileW is missing.";
+            return false;
+        }
+        PROFILEINFOW info = {};
+        info.dwSize = sizeof(info);
+        info.lpUserName = const_cast<wchar_t*>(user);
+        if(!load(token, &info))
+        {
+            char message[120];
+            sprintf_s(message, "Could not load the sample profile (error %lu).", GetLastError());
+            error = message;
+            return false;
+        }
+        profile = info.hProfile;
+        return true;
+    }
+
+    bool buildEnvironment(String & error)
+    {
+        auto create = (CreateEnvironmentBlock_t)GetProcAddress(userenv, "CreateEnvironmentBlock");
+        if(create == nullptr || !create(&environment, token, FALSE) || environment == nullptr)
+        {
+            char message[120];
+            sprintf_s(message, "Could not build the sample environment (error %lu).", GetLastError());
+            error = message;
+            return false;
+        }
+        wchar_t heapValue[8] = {};
+        DWORD heapLen = GetEnvironmentVariableW(L"_NO_DEBUG_HEAP", heapValue, _countof(heapValue));
+        if(heapLen == 0 || heapLen >= _countof(heapValue))
+            return true;
+        const wchar_t* text = (const wchar_t*)environment;
+        size_t count = 0;
+        while(text[count] != L'\0')
+            count += wcslen(text + count) + 1;
+        const wchar_t extra[] = L"_NO_DEBUG_HEAP=";
+        size_t prefix = wcslen(extra);
+        size_t value = wcslen(heapValue);
+        wchar_t* copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (count + prefix + value + 2) * sizeof(wchar_t));
+        if(copy == nullptr)
+        {
+            error = "Could not extend the sample environment.";
+            return false;
+        }
+        memcpy(copy, text, count * sizeof(wchar_t));
+        memcpy(copy + count, extra, prefix * sizeof(wchar_t));
+        memcpy(copy + count + prefix, heapValue, (value + 1) * sizeof(wchar_t));
+        copy[count + prefix + value + 1] = L'\0';
+        auto destroy = (DestroyEnvironmentBlock_t)GetProcAddress(userenv, "DestroyEnvironmentBlock");
+        if(destroy != nullptr)
+            destroy(environment);
+        environment = copy;
+        environmentOwned = true;
+        return true;
+    }
+
+    bool redirectCreateProcess(String & error)
+    {
+        HMODULE engine = GetModuleHandleW(L"TitanEngine.dll");
+        if(engine == nullptr)
+        {
+            error = "TitanEngine.dll is not loaded.";
+            return false;
+        }
+        auto base = (BYTE*)engine;
+        auto dos = (IMAGE_DOS_HEADER*)base;
+        auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+        auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if(directory.VirtualAddress == 0)
+        {
+            error = "TitanEngine.dll has no import table.";
+            return false;
+        }
+        for(auto imports = (IMAGE_IMPORT_DESCRIPTOR*)(base + directory.VirtualAddress); imports->Name != 0; imports++)
+        {
+            auto thunk = (IMAGE_THUNK_DATA*)(base + imports->FirstThunk);
+            auto original = (IMAGE_THUNK_DATA*)(base + imports->OriginalFirstThunk);
+            for(; original->u1.AddressOfData != 0; original++, thunk++)
+            {
+                if(IMAGE_SNAP_BY_ORDINAL(original->u1.Ordinal))
+                    continue;
+                auto hint = (IMAGE_IMPORT_BY_NAME*)(base + original->u1.AddressOfData);
+                if(strcmp(hint->Name, "CreateProcessW") != 0)
+                    continue;
+                DWORD old = 0;
+                if(!VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &old))
+                {
+                    error = "Could not rewrite the TitanEngine import.";
+                    return false;
+                }
+                originalImport = thunk->u1.Function;
+                importSlot = &thunk->u1.Function;
+                thunk->u1.Function = (ULONG_PTR)&SampleAccount::createProcess;
+                VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), old, &old);
+                gActive = this;
+                return true;
+            }
+        }
+        error = "TitanEngine.dll does not import CreateProcessW.";
+        return false;
+    }
+
+    static SampleAccount* gActive;
+
+    static BOOL WINAPI createProcess(LPCWSTR application, LPWSTR command, LPSECURITY_ATTRIBUTES processAttributes, LPSECURITY_ATTRIBUTES threadAttributes, BOOL, DWORD flags, LPVOID, LPCWSTR directory, LPSTARTUPINFOW startup, LPPROCESS_INFORMATION information)
+    {
+        SampleAccount* self = gActive;
+        if(self == nullptr || self->token == nullptr || self->environment == nullptr)
+            return FALSE;
+        enableLaunchPrivileges();
+        // A batch logon has no interactive desktop. Never inherit the debugger
+        // environment or its handles: both would expose the serve token.
+        DWORD sampleFlags = (flags & ~CREATE_NEW_CONSOLE) | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        return CreateProcessAsUserW(self->token, application, command, processAttributes, threadAttributes, FALSE, sampleFlags, self->environment, directory, startup, information);
+    }
+};
+
+SampleAccount* SampleAccount::gActive = nullptr;
+
 int RunDynamicCommand(int argc, const char* const* argv)
 {
     RunOptions options;
@@ -932,9 +1178,18 @@ int RunDynamicCommand(int argc, const char* const* argv)
     guard.recording = true;
     ULONGLONG started = GetTickCount64();
 
+    SampleAccount sampleAccount;
     if(options.hide)
         DynamicHide::PrepareEnvironment();
+    if(!sampleAccount.arm(error))
+    {
+        if(options.hide)
+            DynamicHide::RestoreEnvironment();
+        puts(error.c_str());
+        return 3;
+    }
     bool launched = HeadlessBatch::OpenSuspended(options.file, options.arguments) && !dbgprocesscontainfailed() && fdProcessInfo && fdProcessInfo->hProcess;
+    sampleAccount.disarm();
     if(options.hide)
         DynamicHide::RestoreEnvironment();
     dbgsetprocesscontain(nullptr);

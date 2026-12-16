@@ -28,6 +28,7 @@ The install takes a while. Watch it at http://127.0.0.1:8006. At its end, `oem/i
 
 - copies x64dbg to `C:\Tools\x64dbg`;
 - stores the token in `C:\ProgramData\x64dbg-headless` (readable by SYSTEM and Administrators only);
+- creates a standard user `x64dbg-sample` and runs every sample as that user, so the sample cannot read the token; a sample that requires administrator rights will not start;
 - excludes the work directory from Defender;
 - opens TCP 7700 in the firewall;
 - registers a logon task that runs `oem/start-serve.ps1`.

@@ -52,6 +52,8 @@ Pipes are created with access for the current user, SYSTEM and Administrators, a
 
 The protocol is not encrypted. Anyone with the token can run code on the machine: `cmd` reaches every debugger command, and `run` starts programs. Treat the token as an administrator password. Use loopback, a pipe, or an isolated network such as the internal Docker network in `deploy/windows-vm`.
 
+The VM recipe keeps the token readable by SYSTEM and Administrators, and starts each sample as the standard user `x64dbg-sample`. `headless run` does that when `X64DBG_HEADLESS_SAMPLE_USER` and `X64DBG_HEADLESS_SAMPLE_PASSWORD` are set: it logs the account on as a batch job and launches the sample with `CreateProcessAsUser` and a fresh environment, so the sample does not inherit those variables. A sample that requires administrator rights will not start. Without the variables, `run` launches the sample as the account that started headless.
+
 ## Clients
 
 **One client at a time.** A second client gets one line, `{"id":null,"ok":false,"error":{"code":"busy",...}}`, and is disconnected.

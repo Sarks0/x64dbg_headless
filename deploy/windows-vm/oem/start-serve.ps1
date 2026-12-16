@@ -18,6 +18,13 @@ for ($i = 0; $i -lt 120 -and -not $address; $i++) {
 }
 if (-not $address) { throw "no IPv4 address" }
 
+$samplePasswordPath = Join-Path $secrets "sample-password.txt"
+if (Test-Path $samplePasswordPath) {
+    # headless run logs this account on and starts the sample as that user.
+    $env:X64DBG_HEADLESS_SAMPLE_USER = "x64dbg-sample"
+    $env:X64DBG_HEADLESS_SAMPLE_PASSWORD = (Get-Content $samplePasswordPath -Raw).Trim()
+}
+
 $started = Get-Date
 & $exe serve --name default --listen "tcp:${address}:$port" --listen pipe:x64dbg-headless --allow-remote `
     --token-file "$secrets\token.txt" --workdir C:\HeadlessWork --log "$secrets\serve.log" --no-plugins
