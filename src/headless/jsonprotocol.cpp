@@ -3,6 +3,7 @@
 #include "json.h"
 #include "serverun.h"
 #include "stringutils.h"
+#include "workdir.h"
 #include "transport.h"
 #include "../dbg/_plugins.h"
 
@@ -529,13 +530,42 @@ namespace JsonProtocol
             return path.size() >= 2 && (path[0] == '\\' || path[0] == '/') && (path[1] == '\\' || path[1] == '/');
         }
 
-        void createParents(const std::wstring & path)
+        Reply workFailure(Serve::WorkStatus status, const std::string & error)
         {
-            for(size_t i = gConfig.workDir.size() + 1; i < path.size(); i++)
+            if(status == Serve::WorkStatus::Link)
+                return failure("invalid_params", error);
+            if(status == Serve::WorkStatus::NotFound)
+                return failure("not_found", error);
+            return failure("io_error", error);
+        }
+
+        // The relative path is checked as a string, then opened from the work
+        // directory handle. A junction or symlink is refused instead of followed.
+        bool openWork(const std::string & relative, bool allowRoot, Serve::WorkTarget target, HANDLE & handle, std::string & code, std::string & error)
+        {
+            handle = nullptr;
+            if(gConfig.workDir.empty())
             {
-                if(path[i] == L'\\')
-                    CreateDirectoryW(path.substr(0, i).c_str(), nullptr);
+                code = "no_workdir";
+                error = "file and run methods need serve --workdir";
+                return false;
             }
+            std::wstring normalized;
+            if(!(relative.empty() && allowRoot))
+            {
+                std::string narrow;
+                if(!Serve::SafeRelativePath(relative, narrow, error))
+                {
+                    code = "invalid_params";
+                    return false;
+                }
+                normalized = Utf8ToUtf16(narrow);
+            }
+            Serve::WorkStatus status = Serve::OpenInWorkDir(gConfig.workDir, normalized, target, handle, error);
+            if(status == Serve::WorkStatus::Ok)
+                return true;
+            code = status == Serve::WorkStatus::Link ? "invalid_params" : status == Serve::WorkStatus::NotFound ? "not_found" : "io_error";
+            return false;
         }
 
         Reply doPutFile(const Json::Request & request)
@@ -549,20 +579,22 @@ namespace JsonProtocol
             uint64_t offset = 0;
             if(!integerParam(request, "offset", 0, MaxPutFileSize, offset))
                 return failure("invalid_params", "params.offset must be an integer from 0 to 1073741824");
-            std::wstring path;
             std::string code;
             std::string error;
-            if(!workPath(relative, false, path, code, error))
+            HANDLE file = nullptr;
+            if(!openWork(relative, false, offset == 0 ? Serve::WorkTarget::WriteNew : Serve::WorkTarget::WriteExisting, file, code, error))
                 return failure(code.c_str(), error);
             std::string bytes;
             if(!Serve::Base64Decode(data->text, bytes))
+            {
+                CloseHandle(file);
                 return failure("invalid_params", "params.data is not valid base64");
+            }
             if(offset + bytes.size() > MaxPutFileSize)
+            {
+                CloseHandle(file);
                 return failure("too_large", "a file is limited to 1073741824 bytes");
-            createParents(path);
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, offset == 0 ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if(file == INVALID_HANDLE_VALUE)
-                return failure("io_error", "could not open the file for writing (error " + std::to_string(GetLastError()) + ")");
+            }
             LARGE_INTEGER size = {};
             GetFileSizeEx(file, &size);
             if((uint64_t)size.QuadPart != offset)
@@ -592,14 +624,11 @@ namespace JsonProtocol
                 return failure("invalid_params", "params.offset must be a non-negative integer");
             if(!integerParam(request, "size", MaxFileChunk, MaxFileChunk, want) || want == 0)
                 return failure("invalid_params", "params.size must be an integer from 1 to 786432");
-            std::wstring path;
             std::string code;
             std::string error;
-            if(!workPath(relative, false, path, code, error))
+            HANDLE file = nullptr;
+            if(!openWork(relative, false, Serve::WorkTarget::ReadFile, file, code, error))
                 return failure(code.c_str(), error);
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if(file == INVALID_HANDLE_VALUE)
-                return failure("not_found", "could not open the file (error " + std::to_string(GetLastError()) + ")");
             LARGE_INTEGER size = {};
             GetFileSizeEx(file, &size);
             std::string bytes;
@@ -637,38 +666,30 @@ namespace JsonProtocol
                     return failure("invalid_params", "params.path must be a string");
                 relative = value->text;
             }
-            std::wstring path;
             std::string code;
             std::string error;
-            if(!workPath(relative, true, path, code, error))
+            HANDLE directory = nullptr;
+            if(!openWork(relative, true, Serve::WorkTarget::OpenDirectory, directory, code, error))
                 return failure(code.c_str(), error);
-            WIN32_FIND_DATAW data;
-            HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
-            if(find == INVALID_HANDLE_VALUE)
-                return failure("not_found", "no such directory");
-            Json::ArrayWriter entries;
-            size_t count = 0;
+            std::vector<Serve::WorkEntry> listed;
             bool truncated = false;
-            do
+            Serve::WorkStatus listedStatus = Serve::ListWorkDirectory(directory, 10000, listed, truncated, error);
+            CloseHandle(directory);
+            if(listedStatus != Serve::WorkStatus::Ok)
+                return workFailure(listedStatus, error);
+            Json::ArrayWriter entries;
+            for(const auto & item : listed)
             {
-                std::wstring name = data.cFileName;
-                if(name == L"." || name == L"..")
+                // A link is not a file in this directory. Listing it as a directory
+                // would invite a follow that the next call refuses.
+                if(item.reparse)
                     continue;
-                if(count++ >= 10000)
-                {
-                    truncated = true;
-                    break;
-                }
-                bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
                 Json::ObjectWriter entry;
-                entry.str("name", Utf16ToUtf8(name)).str("type", directory ? "dir" : "file");
-                if(!directory)
-                    entry.num("size", (int64_t)size);
+                entry.str("name", Utf16ToUtf8(item.name)).str("type", item.directory ? "dir" : "file");
+                if(!item.directory)
+                    entry.num("size", (int64_t)item.size);
                 entries.raw(entry.done());
             }
-            while(FindNextFileW(find, &data));
-            FindClose(find);
             return success(Json::ObjectWriter().str("path", relative).raw("entries", entries.done()).boolean("truncated", truncated).done());
         }
 
@@ -760,16 +781,23 @@ namespace JsonProtocol
                 return false;
             }
             if(isAbsoluteWindowsPath(run.file))
-                sample = Utf8ToUtf16(run.file);
-            else if(!workPath(run.file, false, sample, code, error))
-                return false;
-            DWORD attributes = GetFileAttributesW(sample.c_str());
-            if(attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
             {
-                code = "not_found";
-                error = "params.file is not an existing file";
-                return false;
+                sample = Utf8ToUtf16(run.file);
+                DWORD attributes = GetFileAttributesW(sample.c_str());
+                if(attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY))
+                {
+                    code = "not_found";
+                    error = "params.file is not an existing file";
+                    return false;
+                }
+                return true;
             }
+            HANDLE file = nullptr;
+            if(!openWork(run.file, false, Serve::WorkTarget::ReadFile, file, code, error))
+                return false;
+            CloseHandle(file);
+            if(!workPath(run.file, false, sample, code, error))
+                return false;
             return true;
         }
 

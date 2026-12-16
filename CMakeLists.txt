@@ -1141,6 +1141,8 @@ set(headless_SOURCES
 	"src/headless/tostring.h"
 	"src/headless/transport.cpp"
 	"src/headless/transport.h"
+	"src/headless/workdir.cpp"
+	"src/headless/workdir.h"
 )
 
 add_executable(headless)

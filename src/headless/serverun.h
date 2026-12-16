@@ -41,7 +41,7 @@ namespace ServeRun
         void shutdown();
 
     private:
-        void worker(void* process, void* job, unsigned long capMs, Result result, std::wstring runDir, std::function<void(const Result &)> onFinished);
+        void worker(void* process, void* job, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished);
 
         std::mutex mLock;
         void* mJob = nullptr; // the active run's job, owned by its worker

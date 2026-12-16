@@ -4,6 +4,7 @@
 
 #include "json.h"
 #include "stringutils.h"
+#include "workdir.h"
 
 #include <ctime>
 #include <vector>
@@ -21,11 +22,12 @@ namespace ServeRun
         const size_t MaxFiles = 10000;
         const size_t ConsoleTailBytes = 4096;
 
-        bool readFile(const std::wstring & path, size_t limit, std::string & out, bool tail)
+        bool readFile(const std::wstring & workDir, const std::wstring & relative, size_t limit, std::string & out, bool tail)
         {
             out.clear();
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-            if(file == INVALID_HANDLE_VALUE)
+            HANDLE file = nullptr;
+            std::string error;
+            if(Serve::OpenInWorkDir(workDir, relative, Serve::WorkTarget::ReadFile, file, error) != Serve::WorkStatus::Ok)
                 return false;
             LARGE_INTEGER size = {};
             bool ok = GetFileSizeEx(file, &size) != FALSE;
@@ -52,24 +54,33 @@ namespace ServeRun
             return ok;
         }
 
-        void listFiles(const std::wstring & root, const std::wstring & relative, Json::ArrayWriter & files, size_t & count)
+        // `anchor` is the run directory relative to the work directory. `relative`
+        // is inside that run, and the paths written in the result are relative to it.
+        void listFiles(const std::wstring & workDir, const std::wstring & anchor, const std::wstring & relative, Json::ArrayWriter & files, size_t & count)
         {
-            WIN32_FIND_DATAW data;
-            std::wstring pattern = root + (relative.empty() ? L"" : L"\\" + relative) + L"\\*";
-            HANDLE find = FindFirstFileW(pattern.c_str(), &data);
-            if(find == INVALID_HANDLE_VALUE)
+            if(count >= MaxFiles)
                 return;
-            do
+            std::wstring opened = anchor;
+            if(!relative.empty())
+                opened += L"\\" + relative;
+            HANDLE directory = nullptr;
+            std::string error;
+            if(Serve::OpenInWorkDir(workDir, opened, Serve::WorkTarget::OpenDirectory, directory, error) != Serve::WorkStatus::Ok)
+                return;
+            std::vector<Serve::WorkEntry> entries;
+            bool truncated = false;
+            Serve::WorkStatus status = Serve::ListWorkDirectory(directory, MaxFiles - count, entries, truncated, error);
+            CloseHandle(directory);
+            if(status != Serve::WorkStatus::Ok)
+                return;
+            for(const auto & entry : entries)
             {
-                std::wstring name = data.cFileName;
-                if(name == L"." || name == L"..")
-                    continue;
-                std::wstring child = relative.empty() ? name : relative + L"\\" + name;
-                if(data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-                    continue; // never follow links out of the run directory
-                if(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                if(entry.reparse)
+                    continue; // never follow a link out of the run directory
+                std::wstring child = relative.empty() ? entry.name : relative + L"\\" + entry.name;
+                if(entry.directory)
                 {
-                    listFiles(root, child, files, count);
+                    listFiles(workDir, anchor, child, files, count);
                     continue;
                 }
                 if(count++ >= MaxFiles)
@@ -80,11 +91,8 @@ namespace ServeRun
                     if(ch == '\\')
                         ch = '/';
                 }
-                unsigned long long size = ((unsigned long long)data.nFileSizeHigh << 32) | data.nFileSizeLow;
-                files.raw(Json::ObjectWriter().str("path", path).num("size", (int64_t)size).done());
+                files.raw(Json::ObjectWriter().str("path", path).num("size", (int64_t)entry.size).done());
             }
-            while(FindNextFileW(find, &data));
-            FindClose(find);
         }
 
         std::string makeRunId(unsigned counter)
@@ -138,13 +146,22 @@ namespace ServeRun
             mThread.join(); // the previous worker is finishing its callback
 
         runId = makeRunId(++mCounter);
-        std::wstring runsDir = workDir + L"\\runs";
-        std::wstring runDir = runsDir + L"\\" + Utf8ToUtf16(runId);
-        CreateDirectoryW(runsDir.c_str(), nullptr);
-        if(!CreateDirectoryW(runDir.c_str(), nullptr))
+        std::wstring runRelative = L"runs\\" + Utf8ToUtf16(runId);
+        std::wstring runDir = workDir + L"\\" + runRelative;
+        HANDLE runHandle = nullptr;
+        if(Serve::OpenInWorkDir(workDir, runRelative, Serve::WorkTarget::CreateDirectory, runHandle, error) != Serve::WorkStatus::Ok)
+        {
+            errorCode = error.find("link") != std::string::npos ? "invalid_params" : "io_error";
+            if(error.empty())
+                error = "could not create the run directory runs/" + runId;
+            return false;
+        }
+        CloseHandle(runHandle);
+        HANDLE output = nullptr;
+        if(Serve::OpenInWorkDir(workDir, runRelative + L"\\console.log", Serve::WorkTarget::WriteNew, output, error) != Serve::WorkStatus::Ok)
         {
             errorCode = "io_error";
-            error = "could not create the run directory runs/" + runId;
+            error = "could not open console.log for the run";
             return false;
         }
 
@@ -157,7 +174,18 @@ namespace ServeRun
 
         // The child's output goes to console.log; nothing else is inherited.
         SECURITY_ATTRIBUTES inherit = { sizeof(inherit), nullptr, TRUE };
-        HANDLE output = CreateFileW((runDir + L"\\console.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, &inherit, CREATE_ALWAYS, 0, nullptr);
+        // The log handle was opened without inherit. Duplicate it so only this
+        // handle, not the directory walk, is passed to the child.
+        HANDLE inheritedOutput = nullptr;
+        if(!DuplicateHandle(GetCurrentProcess(), output, GetCurrentProcess(), &inheritedOutput, 0, TRUE, DUPLICATE_SAME_ACCESS))
+        {
+            CloseHandle(output);
+            errorCode = "io_error";
+            error = "could not open console.log for the run";
+            return false;
+        }
+        CloseHandle(output);
+        output = inheritedOutput;
         HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, nullptr);
         if(output == INVALID_HANDLE_VALUE || input == INVALID_HANDLE_VALUE)
         {
@@ -238,11 +266,11 @@ namespace ServeRun
         mJob = job;
         mBusy = true;
         mCancelled = false;
-        mThread = std::thread(&Manager::worker, this, (void*)process.hProcess, (void*)job, capMs, result, runDir, onFinished);
+        mThread = std::thread(&Manager::worker, this, (void*)process.hProcess, (void*)job, capMs, result, workDir, runRelative, onFinished);
         return true;
     }
 
-    void Manager::worker(void* processHandle, void* jobHandle, unsigned long capMs, Result result, std::wstring runDir, std::function<void(const Result &)> onFinished)
+    void Manager::worker(void* processHandle, void* jobHandle, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished)
     {
         HANDLE process = (HANDLE)processHandle;
         HANDLE job = (HANDLE)jobHandle;
@@ -266,7 +294,7 @@ namespace ServeRun
         result.exitCode = code;
 
         std::string text;
-        if(readFile(runDir + L"\\report.json", MaxReportBytes, text, false))
+        if(readFile(workDir, runRelative + L"\\report.json", MaxReportBytes, text, false))
         {
             Json::Value value;
             std::string error;
@@ -276,9 +304,9 @@ namespace ServeRun
         }
         Json::ArrayWriter files;
         size_t count = 0;
-        listFiles(runDir, std::wstring(), files, count);
+        listFiles(workDir, runRelative, std::wstring(), files, count);
         result.filesJson = files.done();
-        readFile(runDir + L"\\console.log", ConsoleTailBytes, result.consoleTail, true);
+        readFile(workDir, runRelative + L"\\console.log", ConsoleTailBytes, result.consoleTail, true);
 
         {
             std::lock_guard<std::mutex> lock(mLock);

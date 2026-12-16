@@ -86,7 +86,7 @@ With `auth: "token"`, the client must send `hello` within 10 seconds. Until then
 
 Result: `path`, `size`. Requests are limited to 1 MiB per line, so send about 512 KiB of data per request (the client library does). Files are limited to 1 GiB. Missing folders are created.
 
-Paths cannot be absolute. They cannot contain empty, `.` or `..` components, drive letters, `:` (streams), device names such as `NUL` or `COM1`, or components ending in a dot or a space.
+Paths cannot be absolute. They cannot contain empty, `.` or `..` components, drive letters, `:` (streams), device names such as `NUL` or `COM1`, or components ending in a dot or a space. A junction or symbolic link in the path is refused, so these calls cannot follow a link out of the work directory. `list_files` does not return links.
 
 ### `get_file`
 
