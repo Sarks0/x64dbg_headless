@@ -21,6 +21,7 @@
 #include "sha256.h"
 #include "threading.h"
 #include "filehelper.h"
+#include "../headless/workdir.h"
 #include "xrefs.h"
 #include "TraceRecord.h"
 #include "encodemap.h"
@@ -162,12 +163,14 @@ bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
     }
 
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
-    if(!dbfile)
+    // A run refuses junctions. CopyFileW and the compressor reopen the path,
+    // which would follow a link planted in place of the database.
+    if(!dbfile && !Serve::RunOutputNoFollow())
         CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
     if(json_object_size(root))
     {
         auto dumpSuccess = false;
-        auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        auto hFile = Serve::CreateOutputFile(wdbpath.c_str());
         if(hFile != INVALID_HANDLE_VALUE)
         {
             BufferedWriter bufWriter(hFile);
@@ -185,7 +188,7 @@ bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             return false;
         }
 
-        if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false))
+        if(!disablecompression && !Serve::RunOutputNoFollow() && !settingboolget("Engine", "DisableDatabaseCompression", false))
             LZ4_compress_fileW(wdbpath.c_str(), wdbpath.c_str());
     }
     else //remove database when nothing is in there

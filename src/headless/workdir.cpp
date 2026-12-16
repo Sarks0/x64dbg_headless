@@ -300,6 +300,68 @@ namespace Serve
         return WorkStatus::Ok;
     }
 
+    WorkStatus OpenAbsoluteNoFollow(const std::wstring & path, WorkTarget target, HANDLE & handle, std::string & error)
+    {
+        handle = nullptr;
+        wchar_t full[MAX_PATH * 2] = L"";
+        DWORD length = GetFullPathNameW(path.c_str(), _countof(full), full, nullptr);
+        if(length == 0 || length >= _countof(full))
+        {
+            error = "could not resolve the output path";
+            return WorkStatus::Failed;
+        }
+        // A drive path "C:\dir\file". The root is "C:\"; the rest is relative.
+        if(length < 3 || full[1] != L':' || full[2] != L'\\')
+        {
+            error = "the output path is not a drive path";
+            return WorkStatus::Failed;
+        }
+        std::wstring root(full, 3);
+        std::wstring relative = length > 3 ? std::wstring(full + 3) : std::wstring();
+        while(!relative.empty() && relative.back() == L'\\')
+            relative.pop_back();
+        return OpenInWorkDir(root, relative, target, handle, error);
+    }
+
+    namespace
+    {
+        bool gRunOutputNoFollow = false;
+    }
+
+    void SetRunOutputNoFollow(bool enabled)
+    {
+        gRunOutputNoFollow = enabled;
+    }
+
+    bool RunOutputNoFollow()
+    {
+        return gRunOutputNoFollow;
+    }
+
+    HANDLE CreateOutputFile(const wchar_t* path)
+    {
+        if(!gRunOutputNoFollow)
+            return CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        HANDLE handle = nullptr;
+        std::string error;
+        if(OpenAbsoluteNoFollow(path, WorkTarget::WriteNew, handle, error) != WorkStatus::Ok)
+            return INVALID_HANDLE_VALUE;
+        return handle;
+    }
+
+    bool CreateOutputDirectory(const wchar_t* path)
+    {
+        if(!gRunOutputNoFollow)
+            return CreateDirectoryW(path, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+        HANDLE handle = nullptr;
+        std::string error;
+        WorkStatus status = OpenAbsoluteNoFollow(path, WorkTarget::CreateDirectory, handle, error);
+        if(status != WorkStatus::Ok)
+            return false;
+        CloseHandle(handle);
+        return true;
+    }
+
     WorkStatus ListWorkDirectory(HANDLE directory, size_t cap, std::vector<WorkEntry> & entries, bool & truncated, std::string & error)
     {
         entries.clear();

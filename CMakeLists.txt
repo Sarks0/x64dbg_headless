@@ -446,6 +446,8 @@ set(dbg_SOURCES
 	"src/dbg/x64dbg.h"
 	"src/dbg/xrefs.cpp"
 	"src/dbg/xrefs.h"
+	"src/headless/workdir.cpp"
+	"src/headless/workdir.h"
 )
 
 add_library(dbg SHARED)

@@ -8,6 +8,7 @@
 #include "module.h"
 #include "sha256.h"
 #include "stringutils.h"
+#include "../headless/workdir.h"
 #include "threading.h"
 #include "xrefs.h"
 
@@ -56,7 +57,7 @@ namespace
     bool writeJsonFile(const char* path, JSON root)
     {
         auto wpath = StringUtils::Utf8ToUtf16(path);
-        HANDLE hFile = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        HANDLE hFile = Serve::CreateOutputFile(wpath.c_str());
         bool ok = false;
         if(hFile != INVALID_HANDLE_VALUE)
         {

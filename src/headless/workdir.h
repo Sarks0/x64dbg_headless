@@ -47,4 +47,15 @@ namespace Serve
     // One directory, not including "." and "..". cap is the maximum number of
     // entries returned; truncated is set when another entry remained.
     WorkStatus ListWorkDirectory(HANDLE directory, size_t cap, std::vector<WorkEntry> & entries, bool & truncated, std::string & error);
+
+    // An absolute Win32 path. The drive root is opened, then each component is
+    // opened from the previous handle. A junction or symlink fails with Link.
+    WorkStatus OpenAbsoluteNoFollow(const std::wstring & path, WorkTarget target, HANDLE & handle, std::string & error);
+
+    // While set, CreateOutputFile and CreateOutputDirectory refuse reparse points.
+    // While clear, they are CreateFileW(CREATE_ALWAYS) and CreateDirectoryW.
+    void SetRunOutputNoFollow(bool enabled);
+    bool RunOutputNoFollow();
+    HANDLE CreateOutputFile(const wchar_t* path);
+    bool CreateOutputDirectory(const wchar_t* path);
 }

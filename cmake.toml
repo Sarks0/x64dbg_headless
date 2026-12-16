@@ -67,6 +67,8 @@ clang-any.compile-options = ["-Wno-self-assign-field"]
 type = "shared"
 sources = [
     "src/dbg/*.cpp",
+    "src/headless/workdir.cpp",
+    "src/headless/workdir.h",
     "src/dbg/*.c",
     "src/dbg/*.h",
     "src/dbg/analysis/*.cpp",

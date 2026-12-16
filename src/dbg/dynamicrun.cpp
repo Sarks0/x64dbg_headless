@@ -16,6 +16,7 @@
 #include "runpolicy.h"
 #include "sha256.h"
 #include "stringutils.h"
+#include "../headless/workdir.h"
 
 #include <userenv.h>
 
@@ -597,7 +598,7 @@ namespace
 
     bool writeJsonFile(const String & path, JSON root)
     {
-        HANDLE hFile = CreateFileW(StringUtils::Utf8ToUtf16(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        HANDLE hFile = Serve::CreateOutputFile(StringUtils::Utf8ToUtf16(path).c_str());
         if(hFile == INVALID_HANDLE_VALUE)
             return false;
         bool ok = json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
@@ -1102,6 +1103,20 @@ SampleAccount* SampleAccount::gActive = nullptr;
 
 int RunDynamicCommand(int argc, const char* const* argv)
 {
+    // Serve reads this into its own token and it must not reach the sample.
+    SetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", nullptr);
+    // Report, database, dumps, and analysis output refuse junctions.
+    struct OutputLinkGuard
+    {
+        OutputLinkGuard()
+        {
+            Serve::SetRunOutputNoFollow(true);
+        }
+        ~OutputLinkGuard()
+        {
+            Serve::SetRunOutputNoFollow(false);
+        }
+    } outputLinks;
     RunOptions options;
     String error;
     if(!parseRunOptions(argc, argv, options, error))

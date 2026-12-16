@@ -835,9 +835,11 @@ static int prepareServe(int argc, wchar_t** argv, bool json)
         DWORD length = GetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", buffer, _countof(buffer));
         if(length > 0 && length < _countof(buffer))
             config.token = Utf16ToUtf8(buffer);
-        // Not passed on to debuggees or runs.
-        SetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", nullptr);
+        SecureZeroMemory(buffer, sizeof(buffer));
     }
+    // Not passed on to debuggees or runs, whether it supplied the token or a
+    // token file did. A leftover value would be inherited by headless run.
+    SetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", nullptr);
     if(!config.token.empty() && !Serve::ValidToken(config.token, error))
     {
         fprintf(stderr, "[headless] %s\n", error.c_str());

@@ -11,6 +11,7 @@
 #include "plugin_loader.h"
 #include "sha256.h"
 #include "stringutils.h"
+#include "../headless/workdir.h"
 #include "threading.h"
 #include "value.h"
 
@@ -322,7 +323,7 @@ namespace
     // are written as zeros and counted.
     bool writeRange(const String & file, duint base, duint size, uint64_t & unreadable)
     {
-        HANDLE handle = CreateFileW(StringUtils::Utf8ToUtf16(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        HANDLE handle = Serve::CreateOutputFile(StringUtils::Utf8ToUtf16(file).c_str());
         if(handle == INVALID_HANDLE_VALUE)
             return false;
         std::vector<uint8_t> page(PageSize);
@@ -508,7 +509,7 @@ namespace DynamicCollect
         {
             gState.options.dumpDir = fullPath(options.dumpDir);
             auto wide = StringUtils::Utf8ToUtf16(gState.options.dumpDir);
-            if(!CreateDirectoryW(wide.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            if(!Serve::CreateOutputDirectory(wide.c_str()))
             {
                 error = "Could not create the dump directory: " + gState.options.dumpDir;
                 return false;
