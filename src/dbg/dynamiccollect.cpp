@@ -156,12 +156,18 @@ namespace
     // Set a software breakpoint named `name`. A trace breakpoint (breaking
     // false) has break condition 0: the core runs the plugin callbacks and
     // resumes without pausing. Never touches a breakpoint the user set.
-    const char* setBreakpoint(duint address, const String & name, bool breaking)
+    // noTrap: API trace only. Re-arm with a one-shot breakpoint instead of
+    // EFLAGS.TF (bit 0x100). StepInternal on an ntdll syscall stub delivers a
+    // storm of first-chance STATUS_SINGLE_STEP (0x80000004) at ntdll!NtTraceEvent
+    // and the sample never leaves CRT startup. Hits, module!name and arguments
+    // still come from the breakpoint callback. A run without --trace-api does
+    // not pass notrap.
+    const char* setBreakpoint(duint address, const String & name, bool breaking, bool noTrap)
     {
         BREAKPOINT existing;
         if(BpGet(address, BPNORMAL, nullptr, &existing))
             return "conflict";
-        if(!cmddirectexec(StringUtils::sprintf("bp %p, \"%s\"", address, name.c_str()).c_str()))
+        if(!cmddirectexec(StringUtils::sprintf("bp %p, \"%s\"%s", address, name.c_str(), noTrap ? ", notrap" : "").c_str()))
             return "failed";
         if(!breaking && !cmddirectexec(StringUtils::sprintf("bpcond %p, 0", address).c_str()))
         {
@@ -210,7 +216,7 @@ namespace
                     std::lock_guard<std::mutex> guard(gState.lock);
                     duplicate = gState.apiByAddress.count(address) != 0;
                 }
-                status = duplicate ? "duplicate" : setBreakpoint(address, DynamicCollect::BreakpointPrefix + spec.text(), false);
+                status = duplicate ? "duplicate" : setBreakpoint(address, DynamicCollect::BreakpointPrefix + spec.text(), false, true);
             }
             std::lock_guard<std::mutex> guard(gState.lock);
             auto & api = gState.apis[index];
@@ -533,7 +539,7 @@ namespace DynamicCollect
             // ExitProcess and TerminateProcess(GetCurrentProcess()) both end
             // in NtTerminateProcess, while the address space is still intact.
             duint address = resolveExport("ntdll.dll", "NtTerminateProcess");
-            if(address && strcmp(setBreakpoint(address, String(BreakpointPrefix) + "exit", true), "set") == 0)
+            if(address && strcmp(setBreakpoint(address, String(BreakpointPrefix) + "exit", true, false), "set") == 0)
                 gState.exitHook = address;
             else
                 dputs("Could not set the exit hook; collection happens only at the timeout.");
@@ -591,7 +597,7 @@ namespace DynamicCollect
 
     const char* SetBreakpoint(duint address, const String & name, bool breaking)
     {
-        return setBreakpoint(address, name, breaking);
+        return setBreakpoint(address, name, breaking, false);
     }
 
     duint ResolveExport(const String & moduleFile, const String & function)
