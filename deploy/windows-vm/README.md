@@ -3,7 +3,7 @@
 For platforms that run everything in Docker on Linux. x64dbg needs the real Windows debug API, so the container runs a Windows VM (QEMU/KVM, [dockur/windows](https://github.com/dockur/windows)) and the VM runs `headless serve`. Other containers drive it over TCP with the protocol in `docs/developers/headless-serve.md` and the client in `clients/python`.
 
 ```
-gateway container ──tcp:7700, token──▶ x64dbg-vm container ─▶ Windows VM ─▶ headless serve ─▶ run ─▶ sample
+gateway container ──tcp:7700/7701, token──▶ x64dbg-vm container ─▶ Windows VM ─▶ headless serve (x64/x86) ─▶ run ─▶ sample
         (network "analysis": internal, no route out)
 ```
 
@@ -30,10 +30,10 @@ The install takes a while. Watch it at http://127.0.0.1:8006. At its end, `oem/i
 - stores the token in `C:\ProgramData\x64dbg-headless` (readable by SYSTEM and Administrators only);
 - creates a standard user `x64dbg-sample` and runs every sample as that user, so the sample cannot read the token; a sample that requires administrator rights will not start;
 - excludes the work directory from Defender;
-- opens TCP 7700 in the firewall;
+- opens TCP 7700 (x64) and 7701 (x86) in the firewall;
 - registers a logon task that runs `oem/start-serve.ps1`.
 
-`start-serve.ps1` starts `headless serve` on the VM's own IPv4 address, with the token, `--allow-remote` and `--workdir C:\HeadlessWork`. It uses `--no-plugins`: a sandbox VM needs no plugin listeners.
+`start-serve.ps1` starts `x64\headless.exe serve` on TCP 7700 and `x32\headless.exe serve` on TCP 7701, both on the VM's own IPv4 address, with the token, `--allow-remote` and `--workdir C:\HeadlessWork`. It uses `--no-plugins`: a sandbox VM needs no plugin listeners. Both processes share the work directory; pick the port matching the sample architecture.
 
 Then stop the stack and start it again without the provision file, so the VM has no route out:
 
@@ -48,7 +48,7 @@ From a container on the `analysis` network:
 
 ```python
 from x64dbg_headless import Client
-with Client.connect_tcp("x64dbg-vm", 7700, token=open("token.txt").read().strip()) as c:
+with Client.connect_tcp("x64dbg-vm", 7700, token=open("token.txt").read().strip()) as c:  # x64; use 7701 for x86
     print(c.ping())
     remote = c.upload("sample.exe")
     result = c.run(remote, timeout=120, hide=True, dump=True, analysis=True, trace_api="@common")
@@ -73,7 +73,7 @@ The restore copies `storage/` back from `golden/`, using `--reflink` where the f
 
 `snapshot.sh reset` needs the Docker CLI on the host. In reset mode the VM resets itself instead, so a client with no access to Docker (a gateway container, say) gets a clean VM for every session:
 
-1. Stage with `scripts/stage.sh --power-off-on-exit /path/to/bin`. The logon task then runs `start-serve.ps1 -PowerOffOnExit`, which powers Windows off when serve stops: after a client's `shutdown`, or when a sample kills serve. A serve that fails within 30 seconds of starting leaves the VM up, so a broken image does not loop.
+1. Stage with `scripts/stage.sh --power-off-on-exit /path/to/bin`. The logon task then runs `start-serve.ps1 -PowerOffOnExit`, which powers Windows off when either serve stops: after a client's `shutdown`, or when a sample kills serve. A serve pair that fails within 30 seconds of starting leaves the VM up, so a broken image does not loop.
 2. Install and provision as above. Save `golden/` with `scripts/snapshot.sh save` while the work directory is still empty, before any client has used the VM. A client that leaves its own files in the work directory to check the reset would otherwise find them in every restored VM.
 3. Start with `docker compose -f compose.yaml -f compose.reset.yaml up -d`.
 
@@ -85,7 +85,7 @@ What reset mode does not cover: a sample that stops the VM from powering off kee
 
 These come from the image's README and source (checked December 2026) and have not been run from this repository:
 
-- **Ports.** In its default NAT mode the image forwards every TCP and UDP port of the container to the VM, except ports the container itself owns such as 8006 (`src/network.sh` of qemus/qemu, read December 2026). So 7700 on the `analysis` network reaches serve in the VM. If it does not on your version, give the VM its own address with macvlan and `DHCP: "Y"`.
+- **Ports.** In its default NAT mode the image forwards every TCP and UDP port of the container to the VM, except ports the container itself owns such as 8006 (`src/network.sh` of qemus/qemu, read December 2026). So 7700 and 7701 on the `analysis` network reach the two serve processes in the VM. If they do not on your version, give the VM its own address with macvlan and `DHCP: "Y"`.
 - **Power-off.** With the image's default settings, QEMU exits when Windows powers off and the container exits with it (`src/entry.sh`), which reset mode relies on.
 - **The `/oem` step.** The README says `/oem` is copied to `C:\OEM` and `install.bat` runs in the final install step. `C:\OEM\setup.log` shows the result.
 - **Autologon.** The serve task runs at logon, so the unattended install must log the user on automatically, which the image does by default. Without a logon, nothing listens.
@@ -93,6 +93,6 @@ These come from the image's README and source (checked December 2026) and have n
 
 ## Security notes
 
-- Anyone with the token can run code in the VM: `cmd` reaches every debugger command, and `run` starts programs. Keep the token in the gateway's secrets, and keep port 7700 on an internal network.
-- The protocol is not encrypted. On the internal Docker network that is the same exposure as the gateway's own traffic to its sessions. Do not route port 7700 across a network you do not control.
+- Anyone with the token can run code in the VM: `cmd` reaches every debugger command, and `run` starts programs. Keep the token in the gateway's secrets, and keep ports 7700 and 7701 on an internal network.
+- The protocol is not encrypted. On the internal Docker network that is the same exposure as the gateway's own traffic to its sessions. Do not route ports 7700 and 7701 across a network you do not control.
 - The web console (8006) is bound to the host's loopback.

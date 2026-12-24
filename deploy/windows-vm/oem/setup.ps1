@@ -72,7 +72,7 @@ icacls $work /grant "${sampleUser}:(OI)(CI)M" | Out-Null
 # (Tamper Protection can block this; then exclude it by hand or by policy).
 try { Add-MpPreference -ExclusionPath $work, $tools } catch { Write-Warning "Defender exclusion: $_" }
 
-New-NetFirewallRule -DisplayName "x64dbg headless serve" -Direction Inbound -Protocol TCP -LocalPort 7700 -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName "x64dbg headless serve" -Direction Inbound -Protocol TCP -LocalPort 7700, 7701 -Action Allow -Profile Any | Out-Null
 
 # The unattended install logs this user on automatically. Serve runs in that
 # interactive session, elevated, so it can debug. Samples themselves run as
