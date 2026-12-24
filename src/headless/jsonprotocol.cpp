@@ -275,6 +275,8 @@ namespace JsonProtocol
             uint64_t count = 0;
             if(!integerParam(request, "count", 10, 256, count) || count == 0)
                 return failure("invalid_params", "params.count must be an integer from 1 to 256");
+            if(!DbgIsDebugging())
+                return failure("not_debugging", "no session is open");
             Json::ArrayWriter instructions;
             for(uint64_t i = 0; i < count; i++)
             {
@@ -290,6 +292,8 @@ namespace JsonProtocol
                                  .boolean("call", info.call)
                                  .boolean("branch", info.branch)
                                  .done());
+                if(address > ~(duint)0 - (duint)info.size)
+                    break;
                 address += (duint)info.size;
             }
             return success(Json::ObjectWriter().raw("instructions", instructions.done()).done());
