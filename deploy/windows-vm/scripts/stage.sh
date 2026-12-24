@@ -1,13 +1,21 @@
 #!/bin/sh
 # Copies a built x64dbg (bin/ with x64/ and x32/) into oem/ and creates the
-# serve token. Run before the first start; the token is printed once and kept
-# in oem/token.txt (mode 600) for the client's configuration.
+# serve token kept in oem/token.txt (mode 600). Run before the first start.
 # --power-off-on-exit: the VM powers off when serve stops, for compose.reset.yaml.
+# --print-token: also print the token to stdout; otherwise read oem/token.txt.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 poweroff=no
-if [ "${1:-}" = "--power-off-on-exit" ]; then poweroff=yes; shift; fi
-bin=${1:?usage: stage.sh [--power-off-on-exit] /path/to/x64dbg_headless/bin}
+print_token=no
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --power-off-on-exit) poweroff=yes; shift ;;
+        --print-token) print_token=yes; shift ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+bin=${1:?usage: stage.sh [--power-off-on-exit] [--print-token] /path/to/x64dbg_headless/bin}
 [ -f "$bin/x64/headless.exe" ] || { echo "no x64/headless.exe under $bin" >&2; exit 1; }
 rm -rf "$here/oem/x64dbg"
 mkdir -p "$here/oem/x64dbg"
@@ -22,4 +30,9 @@ if [ ! -f "$here/oem/token.txt" ]; then
     od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$here/oem/token.txt"
     echo >> "$here/oem/token.txt"
 fi
-echo "staged $(du -sh "$here/oem/x64dbg" | cut -f1); token: $(cat "$here/oem/token.txt")"
+chmod 600 "$here/oem/token.txt"
+if [ "$print_token" = yes ]; then
+    echo "staged $(du -sh "$here/oem/x64dbg" | cut -f1); token: $(cat "$here/oem/token.txt")"
+else
+    echo "staged $(du -sh "$here/oem/x64dbg" | cut -f1); token file: $here/oem/token.txt (mode 600; use --print-token to print it)"
+fi

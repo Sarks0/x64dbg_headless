@@ -95,7 +95,7 @@ Checked here: `src/dbg/tests/runhide_test.cpp` passes under GCC with AddressSani
 
 Not hidden: int3 hooks, timing, the parent process, `NtQueryObject` debug object counts, direct system calls. The JSON server's crash handling is client-driven (`con 1`, then `erun`), as documented in `headless-protocol.md`.
 
-## D5 — implemented, not yet run on Windows
+## D5 — implemented; live-tested in the Windows VM
 
 `headless.exe serve` runs the debugger in the background, hosting plugins (a bridge plugin with its own listener works with no GUI) and serving the JSON protocol over TCP and named pipes. It adds a token handshake, work-directory files, `run` in a child process with a kill-on-close job, and `references`. Batch commands skip plugins unless given `--load-plugins`. Also added:
 
@@ -111,10 +111,18 @@ Checked here:
 - The client tests pass against a stand-in server.
 - The headless sources, the core change and the `plugin_compat` test plugin type-check with MinGW-w64 for x64 and x86.
 
-Not checked:
+Checked in a live Windows VM (2026-12-24, Docker/KVM host, external sandbox gateway):
+
+- both `x64\headless.exe serve` (7700) and `x32\headless.exe serve` (7701) started and authenticated;
+- the JSON protocol served `ping`, `cmd`, `eval`, `state`, `read_memory`, `disassemble`, `wait`, and `shutdown`, and the work directory accepted uploaded samples;
+- an x64 sample completed an interactive session (start, registers, disassembly, modules, breakpoints, continue, stack, memory read and end);
+- an x86 sample stopped at the system breakpoint and disassembled;
+- reset mode powered the VM off and restored the golden disk, and a client-side marker detected a VM that had not been reset.
+
+Still not checked:
 
 - an MSVC build;
-- `serve_smoke.py` on Windows;
+- `serve_smoke.py`, `run_smoke.py` and `json_smoke.py` on Windows;
 - a third-party bridge plugin loaded under serve;
-- the VM recipe on a KVM host.
+- the manual `snapshot.sh` path.
 

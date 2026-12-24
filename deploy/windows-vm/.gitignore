@@ -1,5 +1,6 @@
 /oem/x64dbg/
 /oem/token.txt
+/oem/power-off-on-exit
 /oem/setup.log
 /storage/
 /golden/

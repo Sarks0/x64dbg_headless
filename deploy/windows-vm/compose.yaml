@@ -5,10 +5,11 @@
 #   scripts/stage.sh /path/to/x64dbg_headless/bin   # copy the build and a token into oem/
 #   docker compose up -d                           # first start installs Windows (long)
 #
-# Pin the image by digest once a version is validated: image: docker.io/dockurr/windows@sha256:...
+# Pinned to the image digest validated with the VM reset recipe. Update it
+# deliberately and recheck restore-entry.sh against the image's entry point.
 services:
   x64dbg-vm:
-    image: docker.io/dockurr/windows
+    image: docker.io/dockurr/windows@sha256:16fd7c39a3e48bb946d29c59dc6015942e5b900a1fa5d7e5552053bfc48ee2ea
     container_name: x64dbg-vm
     environment:
       VERSION: "11"
@@ -33,6 +34,7 @@ services:
     expose:
       # headless serve inside the VM; reachable by containers on "analysis".
       - "7700"
+      - "7701"
     networks:
       - analysis
     restart: unless-stopped

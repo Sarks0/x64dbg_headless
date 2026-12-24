@@ -17,10 +17,12 @@ gateway container ──tcp:7700/7701, token──▶ x64dbg-vm container ─▶
 ## First start
 
 ```sh
-scripts/stage.sh /path/to/x64dbg_headless/bin      # copies the build into oem/, creates oem/token.txt
+scripts/stage.sh /path/to/x64dbg_headless/bin      # copies the build into oem/, creates oem/token.txt (0600)
 export X64DBG_VM_PASSWORD='...'                     # the Windows account's password
 docker compose -f compose.yaml -f compose.provision.yaml up -d
 ```
+
+The token stays in `oem/token.txt`; pass `--print-token` to `stage.sh` if you want it printed once.
 
 The provision file gives the container internet access for the Windows download. To install offline, mount an ISO at `/custom.iso` (see `compose.yaml`) and start with `docker compose up -d` alone.
 
@@ -81,15 +83,19 @@ At every container start, `scripts/restore-entry.sh` copies `golden/` into `stor
 
 What reset mode does not cover: a sample that stops the VM from powering off keeps it running, dirty. A client should check for itself that the VM was reset, for example with a file it writes after connecting and expects to be gone the next time.
 
-## Things to verify on your host
+## What has been verified on a KVM host
 
-These come from the image's README and source (checked December 2026) and have not been run from this repository:
+The pinned image digest was validated on a local Docker/KVM host (December 2026):
 
-- **Ports.** In its default NAT mode the image forwards every TCP and UDP port of the container to the VM, except ports the container itself owns such as 8006 (`src/network.sh` of qemus/qemu, read December 2026). So 7700 and 7701 on the `analysis` network reach the two serve processes in the VM. If they do not on your version, give the VM its own address with macvlan and `DHCP: "Y"`.
-- **Power-off.** With the image's default settings, QEMU exits when Windows powers off and the container exits with it (`src/entry.sh`), which reset mode relies on.
-- **The `/oem` step.** The README says `/oem` is copied to `C:\OEM` and `install.bat` runs in the final install step. `C:\OEM\setup.log` shows the result.
-- **Autologon.** The serve task runs at logon, so the unattended install must log the user on automatically, which the image does by default. Without a logon, nothing listens.
-- **Pin the image.** Pin it by digest once a version works.
+- **Ports.** The image forwards ports 7700 and 7701 on the `analysis` network to the VM. An external gateway reached both the x64 and x86 serve instances.
+- **Power-off and reset.** With `--power-off-on-exit`, a client `shutdown` stops serve, Windows powers off, QEMU exits, and the container restarts from the golden disk.
+- **The `/oem` step and autologon.** The OEM setup ran, installed both serve binaries, and the logon task started both listeners.
+- **Interactive and batch use.** An x64 sample completed an interactive breakpoint/continue/register/memory/disassembly session; an x86 sample stopped at its system breakpoint and disassembled.
+
+Still not covered:
+
+- A sample that stops the VM from powering off keeps it running, dirty. A client must check that the VM was reset before reusing it.
+- Recheck `restore-entry.sh`'s `/usr/bin/tini -s /run/entry.sh` entry point whenever the pinned image digest changes.
 
 ## Security notes
 
