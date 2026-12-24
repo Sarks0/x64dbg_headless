@@ -254,6 +254,47 @@ namespace JsonProtocol
             return success(Json::ObjectWriter().hex("address", address).num("size", (int64_t)size).str("data", hex).done());
         }
 
+        // Disassemble `count` instructions at `address` (an expression) or at
+        // the current instruction pointer. Uses the debugger's own disassembler
+        // and memory, so it works wherever the debuggee is mapped.
+        Reply doDisassemble(const Json::Request & request)
+        {
+            duint address = 0;
+            if(request.params.get("address"))
+            {
+                std::string error;
+                if(!addressParam(request, "address", address, error))
+                    return failure("invalid_params", error);
+            }
+            else
+            {
+                if(!DbgIsDebugging())
+                    return failure("not_debugging", "no session is open");
+                address = DbgValFromString("cip");
+            }
+            uint64_t count = 0;
+            if(!integerParam(request, "count", 10, 256, count) || count == 0)
+                return failure("invalid_params", "params.count must be an integer from 1 to 256");
+            Json::ArrayWriter instructions;
+            for(uint64_t i = 0; i < count; i++)
+            {
+                BASIC_INSTRUCTION_INFO info;
+                memset(&info, 0, sizeof(info));
+                DbgDisasmFastAt(address, &info);
+                if(info.size <= 0 || info.instruction[0] == 0)
+                    break;
+                instructions.raw(Json::ObjectWriter()
+                                 .hex("address", address)
+                                 .num("size", info.size)
+                                 .str("text", info.instruction)
+                                 .boolean("call", info.call)
+                                 .boolean("branch", info.branch)
+                                 .done());
+                address += (duint)info.size;
+            }
+            return success(Json::ObjectWriter().raw("instructions", instructions.done()).done());
+        }
+
         Reply doPing(const Json::Request &)
         {
             return success(Json::ObjectWriter().str("protocol", ProtocolName).str("arch", ARCH_NAME).done());
@@ -981,6 +1022,8 @@ namespace JsonProtocol
                 handler = doState;
             else if(method == "read_memory")
                 handler = doReadMemory;
+            else if(method == "disassemble")
+                handler = doDisassemble;
             else if(method == "ping")
                 handler = doPing;
             else if(method == "references")

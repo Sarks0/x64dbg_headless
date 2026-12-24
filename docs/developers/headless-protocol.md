@@ -79,6 +79,12 @@ Params: `address`, an expression string; `size`, 1 to 1048576.
 
 Result: `{"address": "0x...", "size": n, "data": "<lowercase hex, two digits per byte>"}`. Errors: `invalid_params`, `not_debugging`, `read_failed` when any byte of the range cannot be read.
 
+### `disassemble`
+
+Params: `address` (an expression string; omitted uses the current instruction pointer, which needs a session), `count` (1 to 256, default 10).
+
+Result: `{"instructions": [{"address": "0x...", "size": n, "text": "...", "call": bool, "branch": bool}, ...]}`. Disassembly stops at the first instruction the debugger cannot read. Errors: `invalid_params`, `not_debugging`.
+
 ### `wait`
 
 Params: `timeout_ms`, 0 to 86400000, default 30000.
@@ -165,4 +171,4 @@ The exact log text and event mix depend on settings (an entry breakpoint, for ex
 
 ## Not yet
 
-Typed methods for registers, memory writes, the memory map, modules and dumps. Until then `cmd` and `eval` reach all of them (`mov`, `savedata`, `$result`, the `mod.*` and `mem.*` expressions). The batch side of D2–D4 (`run`, collection, hiding, the watchdog) is in `headless-engine.md`.
+Typed methods for registers, memory writes, the memory map, modules and dumps. Until then `cmd`, `eval` and `disassemble` reach most of them (`mov`, `savedata`, `$result`, the `mod.*` and `mem.*` expressions, `dis.text`). The batch side of D2–D4 (`run`, collection, hiding, the watchdog) is in `headless-engine.md`.
