@@ -925,7 +925,12 @@ bool MemIsCodePage(duint Address, bool SkipCache)
     if(SkipCache)
     {
         MEMORY_BASIC_INFORMATION mbi = {};
-        if(!VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)Address, &mbi, sizeof(mbi)))
+        if(auto* provider = staticProvider())
+        {
+            if(!provider->query(Address, &mbi))
+                return false;
+        }
+        else if(!VirtualQueryEx(fdProcessInfo->hProcess, (LPVOID)Address, &mbi, sizeof(mbi)))
             return false;
         Protect = mbi.Protect;
     }
@@ -1252,6 +1257,17 @@ bool MemGetProtect(duint Address, bool Reserved, bool Cache, unsigned int* Prote
 
     // Align address to page base
     Address = PAGE_ALIGN(Address);
+
+    if(auto* provider = staticProvider())
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if(!provider->query(Address, &mbi))
+            return false;
+        if(!Reserved && mbi.State == MEM_RESERVE)
+            return false;
+        *Protect = mbi.Protect;
+        return true;
+    }
 
     if(Cache)
     {

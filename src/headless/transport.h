@@ -6,6 +6,7 @@
 #include "servecore.h"
 
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace Transport
@@ -19,6 +20,12 @@ namespace Transport
         // False when the data could not all be written (including a peer that
         // has not read for WriteTimeoutMs); the connection is closed then.
         virtual bool write(const char* data, size_t size) = 0;
+        // Serialize concurrent writers (events and responses) per connection.
+        bool writeAtomic(const char* data, size_t size)
+        {
+            std::lock_guard<std::mutex> lock(mWriteMutex);
+            return write(data, size);
+        }
         // Wakes a blocked read or write. Safe from any thread, more than once.
         virtual void close() = 0;
         virtual std::string peer() const = 0;
@@ -31,6 +38,7 @@ namespace Transport
 
     protected:
         unsigned mReadTimeoutMs = 0;
+        std::mutex mWriteMutex;
     };
 
     // A client that does not read for this long is dropped, so a stuck client

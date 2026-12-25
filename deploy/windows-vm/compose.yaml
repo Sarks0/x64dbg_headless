@@ -45,4 +45,5 @@ networks:
   # start downloads Windows unless /custom.iso is supplied: run that start
   # on a network with egress (compose.provision.yaml), then use this one.
   analysis:
+    name: analysis
     internal: true

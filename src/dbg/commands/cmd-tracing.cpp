@@ -136,6 +136,8 @@ bool cbDebugTraceOverIntoTraceRecord(int argc, char* argv[])
 
 bool cbDebugRunToParty(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(dbgisrunning())
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Cannot start a trace when running, pause execution first."));

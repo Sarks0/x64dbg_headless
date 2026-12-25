@@ -46,7 +46,7 @@ docker compose up -d
 
 ## Checking it
 
-From a container on the `analysis` network:
+From a container attached to the external `analysis` network (defined by `compose.yaml`):
 
 ```python
 from x64dbg_headless import Client
@@ -73,7 +73,7 @@ The restore copies `storage/` back from `golden/`, using `--reflink` where the f
 
 ### Reset mode
 
-`snapshot.sh reset` needs the Docker CLI on the host. In reset mode the VM resets itself instead, so a client with no access to Docker (a gateway container, say) gets a clean VM for every session:
+`snapshot.sh reset` needs the Docker CLI on the host; it runs the copy as root in the pinned VM image so a normal host user does not need to own `storage/`. In reset mode the VM resets itself instead, so a client with no access to Docker (a gateway container, say) gets a clean VM for every session:
 
 1. Stage with `scripts/stage.sh --power-off-on-exit /path/to/bin`. The logon task then runs `start-serve.ps1 -PowerOffOnExit`, which powers Windows off when either serve stops: after a client's `shutdown`, or when a sample kills serve. A serve pair that fails within 30 seconds of starting leaves the VM up, so a broken image does not loop.
 2. Install and provision as above. Save `golden/` with `scripts/snapshot.sh save` while the work directory is still empty, before any client has used the VM. A client that leaves its own files in the work directory to check the reset would otherwise find them in every restored VM.

@@ -19,4 +19,9 @@ namespace HeadlessBatch
     bool RunScriptLines(const String & script, String & error);
     // Rerun control-flow and xref analysis over the main module.
     bool RefreshAnalysis();
+    // Arm the configured standard sample account for TitanEngine launches.
+    // keepEnvironment leaves the credential env for later launches (serve);
+    // batch runs clear it from their own process after reading it.
+    bool SampleAccountBegin(String & error, bool keepEnvironment);
+    void SampleAccountEnd();
 }

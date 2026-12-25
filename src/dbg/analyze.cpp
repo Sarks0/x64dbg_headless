@@ -192,7 +192,7 @@ namespace
             modeUsed = "static";
             return true;
         }
-        if(options.mode == "auto" && canLaunchNative(options.file))
+        if(options.mode == "auto" && !options.hasBase && canLaunchNative(options.file))
         {
             modeUsed = "suspended";
             return openSuspended(options.file);

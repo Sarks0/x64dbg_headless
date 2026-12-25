@@ -141,10 +141,16 @@ namespace
                                       ? FIELD_OFFSET(IMAGE_OPTIONAL_HEADER64, DataDirectory) + (uint64_t)(IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY)
                                       : FIELD_OFFSET(IMAGE_OPTIONAL_HEADER32, DataDirectory) + (uint64_t)(IMAGE_DIRECTORY_ENTRY_BASERELOC + 1) * sizeof(IMAGE_DATA_DIRECTORY);
         if(optionalSize < directoryEnd || nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC)
-            return true;
+        {
+            error = "Image has no base relocation directory and cannot be mapped at another base.";
+            return false;
+        }
         auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
         if(dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_BASE_RELOCATION))
-            return true;
+        {
+            error = "Image has no usable base relocations and cannot be mapped at another base.";
+            return false;
+        }
         uint64_t cursor = dir.VirtualAddress;
         uint64_t end = cursor + dir.Size;
         if(end < cursor || end > mImage.size())
@@ -156,10 +162,16 @@ namespace
         {
             auto block = (PIMAGE_BASE_RELOCATION)(mImage.data() + cursor);
             if(block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION))
-                break;
+            {
+                error = "Malformed base relocation block.";
+                return false;
+            }
             uint64_t blockEnd = cursor + block->SizeOfBlock;
             if(blockEnd < cursor || blockEnd > end)
-                break;
+            {
+                error = "Base relocation block is outside the relocation directory.";
+                return false;
+            }
             auto count = (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
             auto entries = (WORD*)(block + 1);
             for(size_t i = 0; i < count; i++)

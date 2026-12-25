@@ -31,10 +31,12 @@ namespace ServeRun
         ~Manager();
 
         // samplePath and workDir are absolute. On failure errorCode is
-        // "busy", "run_failed" or "io_error". onFinished runs on a worker thread.
+        // "busy", "run_failed" or "io_error". onStarted runs before the worker
+        // starts; onFinished runs on the worker thread.
         bool start(const Serve::RunRequest & request, const std::wstring & samplePath, const std::wstring & workDir,
-                   const std::function<void(const Result &)> & onFinished, std::string & runId, unsigned long & pid,
-                   std::string & errorCode, std::string & error);
+                   const std::function<void(const Result &)> & onFinished,
+                   const std::function<void(const std::string &, unsigned long)> & onStarted,
+                   std::string & runId, unsigned long & pid, std::string & errorCode, std::string & error);
         // False when no run is active.
         bool cancel();
         // Kill any run and wait for its worker. Nothing starts afterwards.

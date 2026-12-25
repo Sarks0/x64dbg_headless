@@ -21,6 +21,7 @@
 #include <userenv.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -903,7 +904,7 @@ struct SampleAccount
             FreeLibrary(userenv);
     }
 
-    bool arm(String & error)
+    bool arm(String & error, bool keepEnvironment)
     {
         wchar_t user[256] = {};
         wchar_t password[256] = {};
@@ -911,7 +912,10 @@ struct SampleAccount
         DWORD userError = GetLastError();
         DWORD passLen = GetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_PASSWORD", password, _countof(password));
         DWORD passError = GetLastError();
-        SetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_PASSWORD", nullptr);
+        // Serve must keep the credential for later init/run commands; the
+        // sample still gets its own environment from CreateEnvironmentBlock.
+        if(!keepEnvironment)
+            SetEnvironmentVariableW(L"X64DBG_HEADLESS_SAMPLE_PASSWORD", nullptr);
         bool userAbsent = userLen == 0 && userError == ERROR_ENVVAR_NOT_FOUND;
         bool passwordAbsent = passLen == 0 && passError == ERROR_ENVVAR_NOT_FOUND;
         bool haveUser = userLen > 0 && userLen < _countof(user);
@@ -946,9 +950,11 @@ struct SampleAccount
         if(importSlot != nullptr)
         {
             DWORD old = 0;
-            VirtualProtect(importSlot, sizeof(ULONG_PTR), PAGE_READWRITE, &old);
-            *importSlot = originalImport;
-            VirtualProtect(importSlot, sizeof(ULONG_PTR), old, &old);
+            if(VirtualProtect(importSlot, sizeof(ULONG_PTR), PAGE_READWRITE, &old))
+            {
+                *importSlot = originalImport;
+                VirtualProtect(importSlot, sizeof(ULONG_PTR), old, &old);
+            }
             importSlot = nullptr;
         }
         if(gActive == this)
@@ -1101,6 +1107,30 @@ private:
 
 SampleAccount* SampleAccount::gActive = nullptr;
 
+namespace
+{
+    std::unique_ptr<SampleAccount> gSampleAccount;
+}
+
+namespace HeadlessBatch
+{
+    bool SampleAccountBegin(String & error, bool keepEnvironment)
+    {
+        if(gSampleAccount)
+            return true;
+        auto account = std::make_unique<SampleAccount>();
+        if(!account->arm(error, keepEnvironment))
+            return false;
+        gSampleAccount = std::move(account);
+        return true;
+    }
+
+    void SampleAccountEnd()
+    {
+        gSampleAccount.reset();
+    }
+}
+
 int RunDynamicCommand(int argc, const char* const* argv)
 {
     // Serve reads this into its own token and it must not reach the sample.
@@ -1193,10 +1223,9 @@ int RunDynamicCommand(int argc, const char* const* argv)
     guard.recording = true;
     ULONGLONG started = GetTickCount64();
 
-    SampleAccount sampleAccount;
     if(options.hide)
         DynamicHide::PrepareEnvironment();
-    if(!sampleAccount.arm(error))
+    if(!HeadlessBatch::SampleAccountBegin(error, false))
     {
         if(options.hide)
             DynamicHide::RestoreEnvironment();
@@ -1204,7 +1233,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
         return 3;
     }
     bool launched = HeadlessBatch::OpenSuspended(options.file, options.arguments) && !dbgprocesscontainfailed() && fdProcessInfo && fdProcessInfo->hProcess;
-    sampleAccount.disarm();
+    HeadlessBatch::SampleAccountEnd();
     if(options.hide)
         DynamicHide::RestoreEnvironment();
     dbgsetprocesscontain(nullptr);

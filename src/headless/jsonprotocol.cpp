@@ -7,11 +7,13 @@
 #include "transport.h"
 #include "../dbg/_plugins.h"
 
+#include <atomic>
 #include <cctype>
 #include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <fcntl.h>
+#include <functional>
 #include <io.h>
 #include <cstdio>
 #include <cstring>
@@ -46,8 +48,7 @@ namespace JsonProtocol
         typedef std::shared_ptr<Transport::Connection> ConnectionPtr;
 
         std::atomic<bool> gActive{ false };
-        bool gStopped = false; // guarded by gWriteLock
-        std::mutex gWriteLock;
+        std::atomic<bool> gStopped{ false };
         // Where events go: stdout with -json; the authenticated client in serve.
         std::mutex gEventLock;
         ConnectionPtr gEvents;
@@ -86,14 +87,11 @@ namespace JsonProtocol
 
         void writeLine(const ConnectionPtr & connection, const std::string & json)
         {
-            if(!gActive || !connection)
-                return;
-            std::lock_guard<std::mutex> lock(gWriteLock);
-            if(gStopped)
+            if(!gActive || !connection || gStopped.load())
                 return;
             std::string line = json;
             line.push_back('\n');
-            connection->write(line.data(), line.size()); // a failed write closes it
+            connection->writeAtomic(line.data(), line.size()); // a failed write closes it
         }
 
         ConnectionPtr eventConnection()
@@ -259,6 +257,8 @@ namespace JsonProtocol
         // and memory, so it works wherever the debuggee is mapped.
         Reply doDisassemble(const Json::Request & request)
         {
+            if(!DbgIsDebugging())
+                return failure("not_debugging", "no session is open");
             duint address = 0;
             if(request.params.get("address"))
             {
@@ -267,16 +267,10 @@ namespace JsonProtocol
                     return failure("invalid_params", error);
             }
             else
-            {
-                if(!DbgIsDebugging())
-                    return failure("not_debugging", "no session is open");
                 address = DbgValFromString("cip");
-            }
             uint64_t count = 0;
             if(!integerParam(request, "count", 10, 256, count) || count == 0)
                 return failure("invalid_params", "params.count must be an integer from 1 to 256");
-            if(!DbgIsDebugging())
-                return failure("not_debugging", "no session is open");
             Json::ArrayWriter instructions;
             for(uint64_t i = 0; i < count; i++)
             {
@@ -630,22 +624,16 @@ namespace JsonProtocol
             uint64_t offset = 0;
             if(!integerParam(request, "offset", 0, MaxPutFileSize, offset))
                 return failure("invalid_params", "params.offset must be an integer from 0 to 1073741824");
+            std::string bytes;
+            if(!Serve::Base64Decode(data->text, bytes))
+                return failure("invalid_params", "params.data is not valid base64");
+            if(offset + bytes.size() > MaxPutFileSize)
+                return failure("too_large", "a file is limited to 1073741824 bytes");
             std::string code;
             std::string error;
             HANDLE file = nullptr;
             if(!openWork(relative, false, offset == 0 ? Serve::WorkTarget::WriteNew : Serve::WorkTarget::WriteExisting, file, code, error))
                 return failure(code.c_str(), error);
-            std::string bytes;
-            if(!Serve::Base64Decode(data->text, bytes))
-            {
-                CloseHandle(file);
-                return failure("invalid_params", "params.data is not valid base64");
-            }
-            if(offset + bytes.size() > MaxPutFileSize)
-            {
-                CloseHandle(file);
-                return failure("too_large", "a file is limited to 1073741824 bytes");
-            }
             LARGE_INTEGER size = {};
             GetFileSizeEx(file, &size);
             if((uint64_t)size.QuadPart != offset)
@@ -874,6 +862,8 @@ namespace JsonProtocol
             bool holdsSlot = false;
             int helloFailures = 0;
             uint64_t authDeadline = 0;
+            std::shared_ptr<std::atomic<bool>> shutdownDone;
+            std::function<void()> requestShutdown;
         };
 
         enum LineResult
@@ -956,6 +946,11 @@ namespace JsonProtocol
             const auto & method = request.method;
             if(method == "hello")
                 return handleHello(session, request);
+            if(method == "ping" && session.needAuth && !session.authenticated)
+            {
+                respond(connection, request.idJson, doPing(request));
+                return KeepReading;
+            }
             if(session.needAuth && !session.authenticated && method != "ping")
             {
                 respond(connection, request.idJson, failure("unauthorized", "send hello with the token first"));
@@ -963,11 +958,23 @@ namespace JsonProtocol
             }
             if(method == "shutdown")
             {
-                // Answer after every earlier request has run; the caller then
-                // queues the shutdown behind this.
-                enqueue([connection, request]()
+                // Answer after every earlier request has run, then send the final
+                // event before the session thread closes the connection.
+                auto done = std::make_shared<std::atomic<bool>>(false);
+                session.shutdownDone = done;
+                auto shutdown = session.requestShutdown;
+                enqueue([connection, request, shutdown, done]()
                 {
                     respond(connection, request.idJson, success("{}"));
+                    emit("shutdown", Json::ObjectWriter().str("reason", "exit").done());
+                    {
+                        std::lock_guard<std::mutex> lock(gEventLock);
+                        if(gEvents == connection)
+                            gEvents = nullptr;
+                    }
+                    if(shutdown)
+                        shutdown();
+                    done->store(true);
                 });
                 return EndServer;
             }
@@ -1003,12 +1010,15 @@ namespace JsonProtocol
                     emit("run_finished", Json::ObjectWriter().str("run_id", result.runId).num("exit_code", (int64_t)result.exitCode).boolean("cancelled", result.cancelled).done());
                     respond(connection, idJson, success(runResultJson(result)));
                 };
-                if(!gRuns.start(run, sample, gConfig.workDir, onFinished, runId, pid, code, message))
+                auto onStarted = [](const std::string & startedId, unsigned long startedPid)
+                {
+                    emit("run_started", Json::ObjectWriter().str("run_id", startedId).str("run_dir", "runs/" + startedId).num("pid", (int64_t)startedPid).done());
+                };
+                if(!gRuns.start(run, sample, gConfig.workDir, onFinished, onStarted, runId, pid, code, message))
                 {
                     respond(connection, request.idJson, failure(code.c_str(), message));
                     return KeepReading;
                 }
-                emit("run_started", Json::ObjectWriter().str("run_id", runId).str("run_dir", "runs/" + runId).num("pid", (int64_t)pid).done());
                 return KeepReading;
             }
             if(method == "run_cancel")
@@ -1141,6 +1151,7 @@ namespace JsonProtocol
         {
             Session session;
             session.connection = connection;
+            session.requestShutdown = requestShutdown;
             session.needAuth = !gConfig.token.empty();
             session.authDeadline = GetTickCount64() + AuthWindowMs;
             session.holdsSlot = !session.needAuth;
@@ -1152,6 +1163,11 @@ namespace JsonProtocol
             {
                 return !gServing.load();
             });
+            if(result == EndServer && session.shutdownDone)
+            {
+                for(int i = 0; i < 3000 && !session.shutdownDone->load(); i++)
+                    Sleep(10);
+            }
             {
                 std::lock_guard<std::mutex> lock(gEventLock);
                 if(gEvents == connection)
@@ -1186,28 +1202,40 @@ namespace JsonProtocol
                 }
                 bool requireAuth = !gConfig.token.empty();
                 ConnectionPtr displaced;
+                ConnectionPtr rejected;
+                const char* rejectCode = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(gClientLock);
                     if(gClient || !gServing)
                     {
-                        const char* message = gClient ? "another client is connected; one client at a time" : "the server is stopping";
-                        writeLine(connection, Json::ErrorResponse("null", gClient ? "busy" : "unavailable", message));
-                        connection->close();
-                        continue;
+                        rejected = connection;
+                        rejectCode = gClient ? "busy" : "unavailable";
                     }
-                    if(requireAuth && (int)gPendingOrder.size() >= MaxPendingAuth)
-                    {
-                        displaced = gPendingOrder.front();
-                        erasePending(displaced);
-                    }
-                    if(!requireAuth)
-                        gClient = connection;
                     else
                     {
-                        gPendingOrder.push_back(connection);
-                        gPendingAuth++;
+                        if(requireAuth && (int)gPendingOrder.size() >= MaxPendingAuth)
+                        {
+                            displaced = gPendingOrder.front();
+                            erasePending(displaced);
+                        }
+                        if(!requireAuth)
+                            gClient = connection;
+                        else
+                        {
+                            gPendingOrder.push_back(connection);
+                            gPendingAuth++;
+                        }
+                        gSessions++;
                     }
-                    gSessions++;
+                }
+                if(rejected)
+                {
+                    const char* message = strcmp(rejectCode, "busy") == 0
+                        ? "another client is connected; one client at a time"
+                        : "the server is stopping";
+                    writeLine(rejected, Json::ErrorResponse("null", rejectCode, message));
+                    rejected->close();
+                    continue;
                 }
                 if(displaced)
                 {
@@ -1284,6 +1312,7 @@ namespace JsonProtocol
     {
         Session session;
         session.connection = gStdio;
+        session.requestShutdown = requestShutdown;
         readLines(session, enqueue, [&shutdownRequested]()
         {
             return shutdownRequested.load();
@@ -1333,6 +1362,10 @@ namespace JsonProtocol
             std::lock_guard<std::mutex> lock(gClientLock);
             if(gClient)
                 gClient->close();
+            for(auto & pending : gPendingOrder)
+                pending->close();
+            gPendingOrder.clear();
+            gPendingAuth = 0;
         }
         gRuns.shutdown();
         {
@@ -1405,7 +1438,6 @@ namespace JsonProtocol
     void Stop(const char* reason)
     {
         emit("shutdown", Json::ObjectWriter().str("reason", reason ? reason : "").done());
-        std::lock_guard<std::mutex> lock(gWriteLock);
-        gStopped = true;
+        gStopped.store(true);
     }
 }

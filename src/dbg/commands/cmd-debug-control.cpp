@@ -15,6 +15,7 @@
 #include "GetPeArch.h"
 #include "database.h"
 #include "filememory.h"
+#include "analyze.h"
 #include "exception.h"
 #include "stringformat.h"
 #include "simplescript.h"
@@ -177,6 +178,13 @@ bool cbDebugInit(int argc, char* argv[])
     init.entryPointRva = entryPointRva;
     init.isDll = isDll;
 
+    String sampleError;
+    if(!HeadlessBatch::SampleAccountBegin(sampleError, true))
+    {
+        dputs(sampleError.c_str());
+        return false;
+    }
+
     dbgcreatedebugthread(&init);
     return true;
 }
@@ -271,6 +279,11 @@ bool cbDebugAttach(int argc, char* argv[])
         return false;
 
     EXCLUSIVE_ACQUIRE(LockDebugStartStop);
+
+    // A static image has no debug loop to detach; close it before attaching so
+    // its provider cannot leak into the live session.
+    if(MemHasStaticProvider())
+        DbgCloseStaticSession();
 
     // Detach instead of terminate when attaching to a new process (if setting enabled)
     if(bIsDebugging && settingboolget("Engine", "DetachOnAttach", false))
@@ -467,6 +480,7 @@ bool cbDebugPause(int argc, char* argv[])
     {
         if(previousSuspendCount != -1)
             ResumeThread(hPauseThread);
+        dbgclearpendingpause(false);
         dputs(QT_TRANSLATE_NOOP("DBG", "The active thread is suspended, switch to a running thread to pause the process"));
         // TODO: perhaps inject an INT3 in the process as an alternative to failing?
         return false;
@@ -475,6 +489,7 @@ bool cbDebugPause(int argc, char* argv[])
     if(!SetBPX(CIP, UE_BREAKPOINT, cbPauseBreakpoint))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Error setting breakpoint at %p! (SetBPX)\n"), CIP);
+        dbgclearpendingpause(false);
         if(ResumeThread(hPauseThread) == -1)
         {
             dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
@@ -489,6 +504,7 @@ bool cbDebugPause(int argc, char* argv[])
     PostThreadMessageA(dwPauseThreadId, WM_NULL, 0, 0);
     if(ResumeThread(hPauseThread) == -1)
     {
+        dbgclearpendingpause(true);
         dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
         return false;
     }
@@ -678,12 +694,16 @@ bool cbInstrInstrUndo(int argc, char* argv[])
 
 bool cbDebugStepUserInto(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     StepIntoUser(cbStep);
     return cbDebugRunInternal(1, argv, history_clear);
 }
 
 bool cbDebugStepSystemInto(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     StepIntoSystem(cbStep);
     return cbDebugRunInternal(1, argv, history_clear);
 }

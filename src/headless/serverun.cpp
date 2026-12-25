@@ -20,6 +20,7 @@ namespace ServeRun
         const unsigned long long DefaultWatchdogSeconds = 300;
         const size_t MaxReportBytes = 32 * 1024 * 1024;
         const size_t MaxFiles = 10000;
+        const int MaxListDepth = 32;
         const size_t ConsoleTailBytes = 4096;
 
         bool readFile(const std::wstring & workDir, const std::wstring & relative, size_t limit, std::string & out, bool tail)
@@ -56,9 +57,9 @@ namespace ServeRun
 
         // `anchor` is the run directory relative to the work directory. `relative`
         // is inside that run, and the paths written in the result are relative to it.
-        void listFiles(const std::wstring & workDir, const std::wstring & anchor, const std::wstring & relative, Json::ArrayWriter & files, size_t & count)
+        void listFiles(const std::wstring & workDir, const std::wstring & anchor, const std::wstring & relative, Json::ArrayWriter & files, size_t & count, int depth)
         {
-            if(count >= MaxFiles)
+            if(count >= MaxFiles || depth > MaxListDepth)
                 return;
             std::wstring opened = anchor;
             if(!relative.empty())
@@ -77,14 +78,15 @@ namespace ServeRun
             {
                 if(entry.reparse)
                     continue; // never follow a link out of the run directory
+                if(count >= MaxFiles)
+                    break;
+                count++;
                 std::wstring child = relative.empty() ? entry.name : relative + L"\\" + entry.name;
                 if(entry.directory)
                 {
-                    listFiles(workDir, anchor, child, files, count);
+                    listFiles(workDir, anchor, child, files, count, depth + 1);
                     continue;
                 }
-                if(count++ >= MaxFiles)
-                    break;
                 std::string path = Utf16ToUtf8(child);
                 for(auto & ch : path)
                 {
@@ -126,8 +128,9 @@ namespace ServeRun
     }
 
     bool Manager::start(const Serve::RunRequest & request, const std::wstring & samplePath, const std::wstring & workDir,
-                        const std::function<void(const Result &)> & onFinished, std::string & runId, unsigned long & pid,
-                        std::string & errorCode, std::string & error)
+                        const std::function<void(const Result &)> & onFinished,
+                        const std::function<void(const std::string &, unsigned long)> & onStarted,
+                        std::string & runId, unsigned long & pid, std::string & errorCode, std::string & error)
     {
         std::lock_guard<std::mutex> lock(mLock);
         if(mShutdown)
@@ -266,6 +269,8 @@ namespace ServeRun
         mJob = job;
         mBusy = true;
         mCancelled = false;
+        if(onStarted)
+            onStarted(runId, pid);
         mThread = std::thread(&Manager::worker, this, (void*)process.hProcess, (void*)job, capMs, result, workDir, runRelative, onFinished);
         return true;
     }
@@ -304,7 +309,7 @@ namespace ServeRun
         }
         Json::ArrayWriter files;
         size_t count = 0;
-        listFiles(workDir, runRelative, std::wstring(), files, count);
+        listFiles(workDir, runRelative, std::wstring(), files, count, 0);
         result.filesJson = files.done();
         readFile(workDir, runRelative + L"\\console.log", ConsoleTailBytes, result.consoleTail, true);
 

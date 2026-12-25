@@ -81,7 +81,7 @@ Result: `{"address": "0x...", "size": n, "data": "<lowercase hex, two digits per
 
 ### `disassemble`
 
-Params: `address` (an expression string; omitted uses the current instruction pointer, which needs a session), `count` (1 to 256, default 10).
+Params: `address` (an expression string; omitted uses the current instruction pointer), `count` (1 to 256, default 10). An open session is required.
 
 Result: `{"instructions": [{"address": "0x...", "size": n, "text": "...", "call": bool, "branch": bool}, ...]}`. Disassembly stops at the first instruction the debugger cannot read. Errors: `invalid_params`, `not_debugging`.
 
