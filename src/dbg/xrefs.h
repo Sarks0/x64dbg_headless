@@ -4,7 +4,15 @@
 #include "_global.h"
 #include "jansson/jansson_x64dbg.h"
 
+struct XrefEdgeView
+{
+    duint target = 0;
+    duint from = 0;
+    XREFTYPE type = XREF_NONE;
+};
+
 bool XrefAdd(duint Address, duint From);
+void XrefEnumerate(std::vector<XrefEdgeView> & edges);
 duint XrefAddMulti(const XREF_EDGE* Edges, duint Count);
 bool XrefGet(duint Address, XREF_INFO* List);
 duint XrefGetCount(duint Address);

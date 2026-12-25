@@ -1,12 +1,12 @@
 #pragma once
 
 #include <BasicView/StdIconTable.h>
+#include <QHash>
 
 #include "core/DbgAdapter.h"
 
 class QAction;
 class QHideEvent;
-class QMenu;
 class QProgressDialog;
 class QShowEvent;
 
@@ -63,6 +63,7 @@ private:
     duint findRow(duint address);
 
     DbgAdapter* mAdapter = nullptr;
+    QHash<duint, DbgMemoryPage> mPagesByBase;
     duint mRip = 0;
     duint mSelectionStart = 0;
     duint mSelectionCount = 0;
@@ -70,10 +71,6 @@ private:
     duint mSelectionAbove = 0;
     SortData mSelectionSort;
     bool mSelectPending = false;
-    QMenu* mContextMenu = nullptr;
-    QMenu* mCopyMenu = nullptr;
-    QAction* mDumpMemoryAction = nullptr;
-    QAction* mSwitchViewAction = nullptr;
     QAction* mGotoRipAction = nullptr;
     QProgressDialog* mDumpProgress = nullptr;
 };

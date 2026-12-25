@@ -96,6 +96,16 @@ static bool analysisRangeFromArgs(int argc, char* argv[], bool allowExceptionSwi
             dputs(QT_TRANSLATE_NOOP("DBG", "Invalid or unreadable range!"));
             return false;
         }
+        // The passes allocate size bytes and read the whole range. A size from the
+        // command line must stay inside the memory region that holds start, as the
+        // selection and module forms already do. This also rejects a wrapping size.
+        duint regionSize = 0;
+        duint regionBase = MemFindBaseAddr(base, &regionSize);
+        if(!regionBase || !regionSize || size > regionSize - (base - regionBase))
+        {
+            dputs(QT_TRANSLATE_NOOP("DBG", "Range crosses the end of its memory region!"));
+            return false;
+        }
         return true;
     }
     dputs(QT_TRANSLATE_NOOP("DBG", "Too many arguments!"));
@@ -574,6 +584,8 @@ bool cbInstrExinfo(int argc, char* argv[])
 
 bool cbInstrTraceexecute(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;

@@ -37,6 +37,7 @@
 #include "debugger_cookie.h"
 #include "debugger_tracing.h"
 #include "handles.h"
+#include <mutex>
 #include <shellapi.h>
 #include <tlhelp32.h>
 
@@ -57,7 +58,11 @@ static std::atomic<DWORD> dwAttachMainThread{ 0 };
 static std::atomic_bool bBreakInExpected{ false };
 static std::atomic<DWORD> dwBreakInThreadId{ 0 };
 static std::atomic<duint> breakInThreadStartAddress{ 0 };
-static volatile long DbgEventsTotal = 0;
+static std::mutex pauseRequestMutex;
+static bool bPauseRequestPending = false;
+static ULONGLONG pauseRequestTime = 0;
+static duint pauseBreakpointAddr = 0;
+static uint64_t pauseRequestGeneration = 0;
 static bool bSkipExceptions = false;
 static duint skipExceptionCount = 0;
 static bool bFreezeStack = false;
@@ -284,6 +289,7 @@ void cbDebuggerPaused()
     // Clear tracing conditions
     dbgcleartracestate();
     dbgClearRtuBreakpoints();
+    dbgclearpendingpause(true);
     bAbortStepping = false;
     stepRepeat = 0;
     // Trace record is not handled by this function currently.
@@ -326,6 +332,11 @@ duint dbgdebuggedbase()
     return pDebuggedBase;
 }
 
+void dbgsetdebuggedbase(duint base)
+{
+    pDebuggedBase = base;
+}
+
 duint dbggettimewastedcounter()
 {
     return timeWastedDebugging;
@@ -338,7 +349,11 @@ bool dbgisrunning()
 
 bool dbgisdebugging()
 {
-    return bIsDebugging && fdProcessInfo != nullptr && fdProcessInfo->hProcess != nullptr;
+    if(!bIsDebugging)
+        return false;
+    if(fdProcessInfo != nullptr && fdProcessInfo->hProcess != nullptr)
+        return true;
+    return MemHasStaticProvider();
 }
 
 bool dbgisdll()
@@ -373,9 +388,53 @@ void dbgclearattachmainthread()
     dwAttachMainThread = 0;
 }
 
-duint dbggetdbgeventcount()
+PauseRequestAction dbgbeginpauserequest(uint64_t & generation)
 {
-    return (duint)InterlockedCompareExchange(&DbgEventsTotal, 0, 0);
+    std::lock_guard<std::mutex> lock(pauseRequestMutex);
+    auto now = GetTickCount64();
+    if(bPauseRequestPending)
+    {
+        generation = pauseRequestGeneration;
+        if(now - pauseRequestTime >= 2000)
+            return PauseRequestAction::EscalateBreakIn;
+        if(pauseBreakpointAddr != 0)
+            return PauseRequestAction::AlreadyArmed;
+        return PauseRequestAction::ArmBreakpoint;
+    }
+    bPauseRequestPending = true;
+    pauseRequestTime = now;
+    pauseBreakpointAddr = 0;
+    generation = ++pauseRequestGeneration;
+    return PauseRequestAction::ArmBreakpoint;
+}
+
+void dbgrecordpausebreakpoint(uint64_t generation, duint addr)
+{
+    bool orphaned = false;
+    {
+        std::lock_guard<std::mutex> lock(pauseRequestMutex);
+        if(bPauseRequestPending && pauseRequestGeneration == generation)
+            pauseBreakpointAddr = addr;
+        else
+            orphaned = true;
+    }
+    if(orphaned && dbgisdebugging() && addr != 0 && !BpGet(addr, BPNORMAL, nullptr, nullptr))
+        DeleteBPX(addr);
+}
+
+void dbgclearpendingpause(bool deleteBreakpoint)
+{
+    duint bpAddr = 0;
+    {
+        std::lock_guard<std::mutex> lock(pauseRequestMutex);
+        bpAddr = pauseBreakpointAddr;
+        bPauseRequestPending = false;
+        pauseRequestTime = 0;
+        pauseBreakpointAddr = 0;
+        pauseRequestGeneration++;
+    }
+    if(deleteBreakpoint && bpAddr != 0 && !BpGet(bpAddr, BPNORMAL, nullptr, nullptr))
+        DeleteBPX(bpAddr);
 }
 
 static duint getBreakInThreadStartAddress()
@@ -438,6 +497,23 @@ void dbgclearexceptionfilters()
 void dbgaddexceptionfilter(ExceptionFilter filter)
 {
     exceptionFilters.push_back(filter);
+}
+
+void dbginsertexceptionfilter(ExceptionFilter filter)
+{
+    exceptionFilters.insert(exceptionFilters.begin(), filter);
+}
+
+void dbgremoveexceptionfilter(ExceptionRange range)
+{
+    for(auto it = exceptionFilters.begin(); it != exceptionFilters.end(); ++it)
+    {
+        if(it->range.start == range.start && it->range.end == range.end)
+        {
+            exceptionFilters.erase(it);
+            return;
+        }
+    }
 }
 
 const ExceptionFilter & dbggetexceptionfilter(unsigned int exception)
@@ -2354,7 +2430,6 @@ static void cbDebugEvent(DEBUG_EVENT* DebugEvent)
     if(DebugEvent->dwDebugEventCode == EXCEPTION_DEBUG_EVENT)
         dwAttachMainThread = 0; //an exception makes the active thread meaningful, stop overriding the pause target
     InterlockedIncrement((volatile long*)&DbgEvents);
-    InterlockedIncrement(&DbgEventsTotal);
     PLUG_CB_DEBUGEVENT debugEventInfo;
     debugEventInfo.DebugEvent = DebugEvent;
     plugincbcall(CB_DEBUGEVENT, &debugEventInfo);
@@ -3010,6 +3085,20 @@ bool dbggetcmdline(char** cmd_line, cmdline_error_t* cmd_line_error, HANDLE hPro
     return true;
 }
 
+static bool (*gContainProcess)(HANDLE process) = nullptr;
+static bool gContainFailed = false;
+
+void dbgsetprocesscontain(bool (*contain)(HANDLE process))
+{
+    gContainProcess = contain;
+    gContainFailed = false;
+}
+
+bool dbgprocesscontainfailed()
+{
+    return gContainFailed;
+}
+
 static DWORD WINAPI scriptThread(void* data)
 {
     CBPLUGINSCRIPT cbScript = (CBPLUGINSCRIPT)data;
@@ -3071,6 +3160,7 @@ static void debugLoopFunction(INIT_STRUCT* init)
     bBreakInExpected = false;
     dwBreakInThreadId = 0;
     breakInThreadStartAddress = 0;
+    dbgclearpendingpause(false);
     dbgsetskipexceptions(false);
     bFreezeStack = false;
 
@@ -3130,7 +3220,10 @@ static void debugLoopFunction(INIT_STRUCT* init)
             {
                 auto msg = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "The executable you are trying to debug requires elevation. Restart as admin?")));
                 auto title = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Elevation")));
-                auto answer = MessageBoxW(GuiGetWindowHandle(), msg.c_str(), title.c_str(), MB_ICONQUESTION | MB_YESNO);
+                // Nobody can answer a dialog in headless mode, and it would block the run.
+                auto answer = BridgeIsHeadless() ? IDNO : MessageBoxW(GuiGetWindowHandle(), msg.c_str(), title.c_str(), MB_ICONQUESTION | MB_YESNO);
+                if(BridgeIsHeadless())
+                    dputs(QT_TRANSLATE_NOOP("DBG", "The executable requires elevation: run headless elevated."));
                 wchar_t wszProgramPath[MAX_PATH] = L"";
                 if(answer == IDYES && dbgrestartadmin())
                 {
@@ -3157,6 +3250,19 @@ static void debugLoopFunction(INIT_STRUCT* init)
             return;
         }
         fdProcessInfo = processInfo;
+
+        // DEBUG_PROCESS has not been continued yet, so the loader has not run
+        // static-import DllMain. Assign the job now or those DllMains can
+        // CreateProcess children that teardown will not kill.
+        if(gContainProcess && !gContainProcess(processInfo->hProcess))
+        {
+            gContainFailed = true;
+            TerminateProcess(processInfo->hProcess, 1);
+            CloseHandle(processInfo->hProcess);
+            CloseHandle(processInfo->hThread);
+            fdProcessInfo->hProcess = fdProcessInfo->hThread = nullptr;
+            return;
+        }
 
         //check for WOW64
         BOOL wow64 = false, mewow64 = false;
@@ -3287,6 +3393,7 @@ static void debugLoopFunction(INIT_STRUCT* init)
     bBreakInExpected = false;
     dwBreakInThreadId = 0;
     breakInThreadStartAddress = 0;
+    dbgclearpendingpause(false);
     GuiSetDebugState(stopped);
     GuiUpdateAllViews();
     dputs(QT_TRANSLATE_NOOP("DBG", "Debugging stopped!"));

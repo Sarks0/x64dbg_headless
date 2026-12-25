@@ -1,5 +1,6 @@
 #include "cmd-tracing.h"
 #include "debugger.h"
+#include "memory.h"
 #include "threading.h"
 #include "module.h"
 #include "console.h"
@@ -12,6 +13,8 @@ extern std::vector<std::pair<duint, duint>> RunToUserCodeBreakpoints;
 
 static bool genericConditionalTraceCommand(TITANCBSTEP callback, STEPFUNCTION stepFunction, int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     if(dbgtraceactive())
@@ -133,6 +136,8 @@ bool cbDebugTraceOverIntoTraceRecord(int argc, char* argv[])
 
 bool cbDebugRunToParty(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(dbgisrunning())
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Cannot start a trace when running, pause execution first."));

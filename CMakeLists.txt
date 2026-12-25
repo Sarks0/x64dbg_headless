@@ -244,6 +244,10 @@ set(dbg_SOURCES
 	"src/dbg/analysis/recursiveanalysis.h"
 	"src/dbg/analysis/xrefsanalysis.cpp"
 	"src/dbg/analysis/xrefsanalysis.h"
+	"src/dbg/analysisexport.cpp"
+	"src/dbg/analysisexport.h"
+	"src/dbg/analyze.cpp"
+	"src/dbg/analyze.h"
 	"src/dbg/animate.cpp"
 	"src/dbg/animate.h"
 	"src/dbg/args.h"
@@ -323,7 +327,12 @@ set(dbg_SOURCES
 	"src/dbg/disasm_fast.h"
 	"src/dbg/disasm_helper.cpp"
 	"src/dbg/disasm_helper.h"
+	"src/dbg/dynamiccollect.cpp"
+	"src/dbg/dynamiccollect.h"
+	"src/dbg/dynamichide.cpp"
+	"src/dbg/dynamichide.h"
 	"src/dbg/dynamicmem.h"
+	"src/dbg/dynamicrun.cpp"
 	"src/dbg/encodemap.cpp"
 	"src/dbg/encodemap.h"
 	"src/dbg/exception.cpp"
@@ -339,6 +348,8 @@ set(dbg_SOURCES
 	"src/dbg/filehelper.cpp"
 	"src/dbg/filehelper.h"
 	"src/dbg/filemap.h"
+	"src/dbg/filememory.cpp"
+	"src/dbg/filememory.h"
 	"src/dbg/formatfunctions.cpp"
 	"src/dbg/formatfunctions.h"
 	"src/dbg/function.cpp"
@@ -364,6 +375,7 @@ set(dbg_SOURCES
 	"src/dbg/main.cpp"
 	"src/dbg/memory.cpp"
 	"src/dbg/memory.h"
+	"src/dbg/memoryprovider.h"
 	"src/dbg/mnemonichelp.cpp"
 	"src/dbg/mnemonichelp.h"
 	"src/dbg/module.cpp"
@@ -388,7 +400,12 @@ set(dbg_SOURCES
 	"src/dbg/plugin_loader.h"
 	"src/dbg/reference.cpp"
 	"src/dbg/reference.h"
+	"src/dbg/runcollect.h"
+	"src/dbg/runhide.h"
+	"src/dbg/runpolicy.h"
 	"src/dbg/serializablemap.h"
+	"src/dbg/sha256.cpp"
+	"src/dbg/sha256.h"
 	"src/dbg/simplescript.cpp"
 	"src/dbg/simplescript.h"
 	"src/dbg/stackinfo.cpp"
@@ -429,6 +446,8 @@ set(dbg_SOURCES
 	"src/dbg/x64dbg.h"
 	"src/dbg/xrefs.cpp"
 	"src/dbg/xrefs.h"
+	"src/headless/workdir.cpp"
+	"src/headless/workdir.h"
 )
 
 add_library(dbg SHARED)
@@ -474,6 +493,7 @@ target_link_libraries(dbg PRIVATE
 	Ws2_32
 	Wininet
 	Iphlpapi
+	bcrypt
 )
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 4) # x86
@@ -1109,10 +1129,22 @@ endif()
 set(headless_SOURCES
 	cmake.toml
 	"src/headless/headless.cpp"
+	"src/headless/json.cpp"
+	"src/headless/json.h"
+	"src/headless/jsonprotocol.cpp"
+	"src/headless/jsonprotocol.h"
+	"src/headless/servecore.cpp"
+	"src/headless/servecore.h"
+	"src/headless/serverun.cpp"
+	"src/headless/serverun.h"
 	"src/headless/signaturecheck.cpp"
 	"src/headless/stringutils.cpp"
 	"src/headless/stringutils.h"
 	"src/headless/tostring.h"
+	"src/headless/transport.cpp"
+	"src/headless/transport.h"
+	"src/headless/workdir.cpp"
+	"src/headless/workdir.h"
 )
 
 add_executable(headless)
@@ -1126,6 +1158,8 @@ endif()
 
 target_link_libraries(headless PRIVATE
 	bridge
+	ws2_32
+	advapi32
 )
 
 if(MSVC) # msvc

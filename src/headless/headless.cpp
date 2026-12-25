@@ -6,12 +6,18 @@
 #include <atomic>
 #include <cstdio>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "stringutils.h"
+#include "jsonprotocol.h"
+#include "servecore.h"
+
+#include <share.h>
 
 #define Cmd(x) DbgCmdExecDirect(x)
 #define Eval(x) DbgValFromString(x)
@@ -22,6 +28,12 @@ static std::vector<SCRIPTTYPEINFO> scriptInfo;
 static int curScriptId = 0;
 static bool dbgStopped = false;
 static DWORD dwGuiThreadId = 0;
+static bool jsonMode = false; // -json: JSON-lines protocol instead of text
+static bool serveMode = false; // serve: protocol over TCP or pipes, plugins loaded
+static HANDLE serveStopEvent = nullptr;
+static std::mutex serveLogMutex;
+static FILE* serveLogFile = nullptr;
+static Serve::MenuIds menuIds;
 static moodycamel::BlockingConcurrentQueue<std::function<bool()>> queue;
 static constexpr DWORD NoShutdownCtrlType = MAXDWORD;
 static std::atomic<bool> shutdownRequested{ false };
@@ -69,6 +81,24 @@ static void appendRedirectedLog(const char* text)
 
     fwrite(text, 1, strlen(text), redirectLogFile);
     fflush(redirectLogFile);
+}
+
+static void serveLog(const char* text)
+{
+    if(text == nullptr || *text == '\0')
+        return;
+    std::lock_guard<std::mutex> lock(serveLogMutex);
+    if(serveLogFile == nullptr)
+        return;
+    fwrite(text, 1, strlen(text), serveLogFile);
+    fflush(serveLogFile);
+}
+
+static void serveNotice(const char* kind, const char* text)
+{
+    std::string line = std::string("[") + kind + "] " + text + "\n";
+    printf("%s", line.c_str());
+    serveLog(line.c_str());
 }
 
 static void requestShutdown()
@@ -140,6 +170,12 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
 
+    if(jsonMode && !JsonProtocol::Start())
+    {
+        puts("[headless] -json: could not take over stdin and stdout");
+        return 1;
+    }
+
     shutdownRequested = false;
     consoleCloseRequested = false;
     shutdownCtrlType = NoShutdownCtrlType;
@@ -149,14 +185,60 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     const char* errormsg = DbgInitBlocking();
     if(errormsg)
     {
-        puts(errormsg);
+        if(jsonMode)
+        {
+            JsonProtocol::OnNotice("fatal", errormsg);
+            JsonProtocol::Stop("init_failed");
+        }
+        else
+        {
+            puts(errormsg);
+            serveLog(errormsg);
+        }
         return 1;
     }
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
 
-    puts("[headless] entering command loop...");
-    std::thread commandThread([]()
+    auto enqueueJob = [](std::function<void()> job)
     {
+        queue.enqueue([job]()
+        {
+            job();
+            return true;
+        });
+    };
+    if(jsonMode)
+        JsonProtocol::Ready();
+    else if(serveMode)
+    {
+        JsonProtocol::StartServing(enqueueJob, requestShutdown);
+        serveNotice("serve", "ready; stop with \"headless serve --stop\" (and the same --name)");
+    }
+    else
+        puts("[headless] entering command loop...");
+    std::thread commandThread([enqueueJob]()
+    {
+        if(jsonMode)
+        {
+            JsonProtocol::ReadLoop(enqueueJob, requestShutdown, shutdownRequested);
+            return;
+        }
+        if(serveMode)
+        {
+            // Clients are served on the protocol's own threads; this thread
+            // waits for a stop request.
+            while(!shutdownRequested.load())
+            {
+                if(WaitForSingleObject(serveStopEvent, 200) == WAIT_OBJECT_0)
+                {
+                    JsonProtocol::OnNotice("shutdown", "serve --stop");
+                    requestShutdown();
+                    break;
+                }
+            }
+            JsonProtocol::StopServing();
+            return;
+        }
         while(!shutdownRequested.load())
         {
             std::string command;
@@ -222,7 +304,12 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
         if(!job())
         {
             if(const auto reason = shutdownCtrlTypeToString(shutdownCtrlType.load()))
-                printf("[headless] shutdown requested by %s\n", reason);
+            {
+                if(jsonMode || serveMode)
+                    JsonProtocol::OnNotice("shutdown", reason);
+                else
+                    printf("[headless] shutdown requested by %s\n", reason);
+            }
             DbgExit();
             dbgStopped = true;
             if(consoleCloseRequested.load())
@@ -238,6 +325,18 @@ extern "C" __declspec(dllexport) int _gui_guiinit(int argc, char* argv[])
     commandThreadHandle = nullptr;
     stopRedirectLog();
     SetConsoleCtrlHandler(consoleCtrlHandler, FALSE);
+    if(jsonMode || serveMode)
+        JsonProtocol::Stop("exit");
+    if(serveMode)
+    {
+        serveNotice("serve", "stopped");
+        std::lock_guard<std::mutex> lock(serveLogMutex);
+        if(serveLogFile)
+        {
+            fclose(serveLogFile);
+            serveLogFile = nullptr;
+        }
+    }
     return 0;
 }
 
@@ -247,7 +346,8 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 {
     if(dbgStopped) //there can be no more messages if the debugger stopped = IGNORE
     {
-        printf("[WARN] Ignored %s (%d)\n", guimsg2str(type), type);
+        if(!jsonMode)
+            printf("[WARN] Ignored %s (%d)\n", guimsg2str(type), type);
         return nullptr;
     }
 
@@ -294,7 +394,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
         break;
 
     case GUI_SYMBOL_LOG_ADD:
-        printf("[SYMBOL] %s", (const char*)param1);
+        if(jsonMode || serveMode)
+            JsonProtocol::OnNotice("symbol", (const char*)param1);
+        else
+            printf("[SYMBOL] %s", (const char*)param1);
         if(param1)
         {
             std::string line = std::string("[SYMBOL] ") + (const char*)param1;
@@ -304,7 +407,11 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 
     case GUI_ADD_MSG_TO_LOG_HTML:
     case GUI_ADD_MSG_TO_LOG:
-        printf("%s", (const char*)param1);
+        if(jsonMode || serveMode)
+            JsonProtocol::OnLog((const char*)param1);
+        if(!jsonMode)
+            printf("%s", (const char*)param1);
+        serveLog((const char*)param1);
         appendRedirectedLog((const char*)param1);
         break;
 
@@ -319,7 +426,10 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
     case GUI_SET_DEBUG_STATE:
     {
         auto s = DBGSTATE(duint(param1));
-        printf("[STATE] %s\n", dbgstate2str(s));
+        if(jsonMode || serveMode)
+            JsonProtocol::OnState(s);
+        if(!jsonMode)
+            printf("[STATE] %s\n", dbgstate2str(s));
     }
     break;
 
@@ -477,9 +587,155 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
     }
     break;
 
+    // Plugins and commands that would use GUI features. Answers match what a
+    // GUI user who does nothing would give: no input, "no" to questions.
+    case GUI_MENU_ADD:
+    case GUI_MENU_ADD_ENTRY:
+        // A distinct id per menu and entry, as the GUI gives; never -1, which
+        // the plugin loader treats as failure.
+        return (void*)(duint)menuIds.next();
+
+    case GUI_MENU_ADD_SEPARATOR:
+    case GUI_MENU_CLEAR:
+    case GUI_MENU_REMOVE:
+    case GUI_MENU_SET_ICON:
+    case GUI_MENU_SET_ENTRY_ICON:
+    case GUI_MENU_SET_ENTRY_CHECKED:
+    case GUI_MENU_SET_VISIBLE:
+    case GUI_MENU_SET_ENTRY_VISIBLE:
+    case GUI_MENU_SET_NAME:
+    case GUI_MENU_SET_ENTRY_NAME:
+    case GUI_MENU_SET_ENTRY_HOTKEY:
+    case GUI_AUTOCOMPLETE_DELCMD:
+    case GUI_AUTOCOMPLETE_CLEARALL:
+    case GUI_ADD_FAVOURITE_TOOL:
+    case GUI_ADD_FAVOURITE_COMMAND:
+    case GUI_SET_FAVOURITE_TOOL_SHORTCUT:
+    case GUI_ADD_QWIDGET_TAB:
+    case GUI_SHOW_QWIDGET_TAB:
+    case GUI_CLOSE_QWIDGET_TAB:
+    case GUI_PROCESS_EVENTS:
+    case GUI_SYMBOL_LOG_CLEAR:
+    case GUI_SYMBOL_SET_PROGRESS:
+    case GUI_SYMBOL_REFRESH_CURRENT:
+    case GUI_CLEAR_LOG:
+    case GUI_SET_LOG_ENABLED:
+    case GUI_SHOW_REF:
+    case GUI_SHOW_THREADS:
+    case GUI_SHOW_TRACE:
+    case GUI_SHOW_STRUCT:
+    case GUI_SELECT_IN_MEMORY_MAP:
+    case GUI_SELECT_IN_SYMBOLS_TAB:
+    case GUI_GRAPH_AT:
+    case GUI_LOAD_GRAPH:
+    case GUI_TYPE_CLEAR:
+    case GUI_TYPE_LIST_UPDATED:
+    case GUI_TYPE_VISIT:
+    case GUI_FOLD_DISASSEMBLY:
+    case GUI_DUMP_AT_N:
+    case GUI_LOAD_SOURCE_FILE:
+    case GUI_OPEN_TRACE_FILE:
+    case GUI_GOTO_TRACE:
+    case GUI_SET_LAST_EXCEPTION:
+    case GUI_SCRIPT_ADD:
+    case GUI_SCRIPT_CLEAR:
+    case GUI_SCRIPT_SETTITLE:
+    case GUI_SCRIPT_SETINFOLINE:
+    case GUI_SCRIPT_ENABLEHIGHLIGHTING:
+    case GUI_REF_RELOADDATA:
+    case GUI_REF_SETSINGLESELECTION:
+    case GUI_REF_SETPROGRESS:
+    case GUI_REF_SETCURRENTTASKPROGRESS:
+    case GUI_REF_SETSEARCHSTARTCOL:
+    case GUI_REF_ADDCOMMAND:
+    case GUI_ADD_INFO_LINE:
+        break;
+
+    case GUI_IS_LOG_ENABLED:
+        return (void*)true;
+
+    case GUI_GET_MAIN_THREAD_ID:
+        return (void*)(duint)dwGuiThreadId;
+
+    case GUI_GET_ACTIVE_VIEW:
+        if(param1)
+            memset(param1, 0, sizeof(ACTIVEVIEW));
+        break;
+
+    case GUI_GET_CURRENT_GRAPH:
+        if(param1)
+            memset(param1, 0, sizeof(BridgeCFGraphList));
+        break;
+
+    case GUI_GET_DISASSEMBLY:
+    case GUI_TYPE_ADDNODE:
+        return nullptr;
+
+    case GUI_GETLINE_WINDOW:
+    case GUI_SCRIPT_MSGYN:
+    case GUI_SCRIPT_MESSAGE:
+    case GUI_SCRIPT_ERROR:
+    case GUI_DISPLAY_WARNING:
+    case GUI_ADD_MSG_TO_STATUSBAR:
+    {
+        // Nobody can answer: report what was asked and answer no.
+        std::string text = guimsg2str(type);
+        if(type == GUI_DISPLAY_WARNING && param1 && param2)
+            text = std::string((const char*)param1) + ": " + (const char*)param2;
+        else if(param1)
+            text += std::string(": ") + (const char*)param1;
+        if(jsonMode || serveMode)
+            JsonProtocol::OnNotice(type == GUI_ADD_MSG_TO_STATUSBAR ? "status" : "prompt", text.c_str());
+        else
+            printf("[PROMPT] %s (answered no)\n", text.c_str());
+        return nullptr;
+    }
+
+    case GUI_REF_INITIALIZE:
+        JsonProtocol::References().initialize(param1 ? (const char*)param1 : "");
+        break;
+
+    case GUI_REF_ADDCOLUMN:
+        JsonProtocol::References().addColumn(param2 ? (const char*)param2 : "");
+        break;
+
+    case GUI_REF_DELETEALLCOLUMNS:
+        JsonProtocol::References().deleteAllColumns();
+        break;
+
+    case GUI_REF_SETROWCOUNT:
+        JsonProtocol::References().setRowCount((int)(duint)param1);
+        break;
+
+    case GUI_REF_GETROWCOUNT:
+    case GUI_REF_SEARCH_GETROWCOUNT:
+        return (void*)(duint)JsonProtocol::References().rowCount();
+
+    case GUI_REF_SETCELLCONTENT:
+    {
+        auto info = (const CELLINFO*)param1;
+        if(info)
+            JsonProtocol::References().setCell(info->row, info->col, info->str ? info->str : "");
+    }
+    break;
+
+    case GUI_REF_GETCELLCONTENT:
+    case GUI_REF_SEARCH_GETCELLCONTENT:
+    {
+        // The caller frees the text with BridgeFree, as with the GUI.
+        std::string text;
+        JsonProtocol::References().cell((int)(duint)param1, (int)(duint)param2, text);
+        auto result = (char*)BridgeAlloc(text.size() + 1);
+        memcpy(result, text.c_str(), text.size() + 1);
+        return result;
+    }
+
     default:
     {
-        printf("[TODO] Not implemented %s (%d)\n", guimsg2str(type), type);
+        if(jsonMode || serveMode)
+            JsonProtocol::OnNotice("unhandled_gui_message", guimsg2str(type));
+        else
+            printf("[TODO] Not implemented %s (%d)\n", guimsg2str(type), type);
         break;
     }
     }
@@ -489,6 +745,173 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
 extern "C" __declspec(dllexport) const char* _gui_translate_text(const char* source)
 {
     return source;
+}
+
+static std::wstring stopEventName(const std::string & name, bool global)
+{
+    return std::wstring(global ? L"Global\\" : L"Local\\") + L"x64dbg-headless-serve-" + Utf8ToUtf16(name);
+}
+
+static bool readTokenFile(const std::string & path, std::string & token)
+{
+    FILE* file = nullptr;
+    if(_wfopen_s(&file, Utf8ToUtf16(path).c_str(), L"rb") != 0 || file == nullptr)
+        return false;
+    std::string text(4096, '\0');
+    size_t read = fread(&text[0], 1, text.size(), file);
+    fclose(file);
+    text.resize(read);
+    token = Serve::TokenFromFileText(text);
+    return true;
+}
+
+static std::wstring fullPath(const std::wstring & path)
+{
+    DWORD length = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if(length == 0)
+        return std::wstring();
+    std::wstring result(length, L'\0');
+    length = GetFullPathNameW(path.c_str(), length, &result[0], nullptr);
+    result.resize(length);
+    while(result.size() > 3 && (result.back() == L'\\' || result.back() == L'/'))
+        result.pop_back();
+    return result;
+}
+
+// "headless serve ...": checks options, handles --stop, takes the instance
+// name and binds the listeners. Returns an exit code, or -1 to start serving.
+static int prepareServe(int argc, wchar_t** argv, bool json)
+{
+    std::vector<std::string> args;
+    for(int i = 2; i < argc; i++)
+        args.push_back(Utf16ToUtf8(argv[i]));
+    Serve::ServeOptions options;
+    std::string error;
+    if(!Serve::ParseServeArgs(args, options, error))
+    {
+        fprintf(stderr, "[headless] %s\n%s\n", error.c_str(), Serve::ServeUsage);
+        return 2;
+    }
+    if(options.help)
+    {
+        puts(Serve::ServeUsage);
+        return 0;
+    }
+    if(json)
+    {
+        fprintf(stderr, "[headless] serve and -json cannot be combined; serve speaks the same protocol over --listen\n");
+        return 2;
+    }
+    if(options.stop)
+    {
+        for(bool global : { true, false })
+        {
+            HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, stopEventName(options.name, global).c_str());
+            if(event)
+            {
+                SetEvent(event);
+                CloseHandle(event);
+                printf("[headless] asked serve instance \"%s\" to stop\n", options.name.c_str());
+                return 0;
+            }
+        }
+        fprintf(stderr, "[headless] no serve instance named \"%s\" is running (or it belongs to another user)\n", options.name.c_str());
+        return 3;
+    }
+
+    JsonProtocol::ServeConfig config;
+    config.listen = options.listen;
+    if(!options.tokenFile.empty())
+    {
+        if(!readTokenFile(options.tokenFile, config.token))
+        {
+            fprintf(stderr, "[headless] could not read the token file %s\n", options.tokenFile.c_str());
+            return 2;
+        }
+    }
+    else
+    {
+        wchar_t buffer[512] = L"";
+        DWORD length = GetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", buffer, _countof(buffer));
+        if(length > 0 && length < _countof(buffer))
+            config.token = Utf16ToUtf8(buffer);
+        SecureZeroMemory(buffer, sizeof(buffer));
+    }
+    // Not passed on to debuggees or runs, whether it supplied the token or a
+    // token file did. A leftover value would be inherited by headless run.
+    SetEnvironmentVariableW(L"X64DBG_HEADLESS_TOKEN", nullptr);
+    if(!config.token.empty() && !Serve::ValidToken(config.token, error))
+    {
+        fprintf(stderr, "[headless] %s\n", error.c_str());
+        return 2;
+    }
+    for(const auto & endpoint : options.listen)
+    {
+        if(!Serve::CheckListenPolicy(endpoint, !config.token.empty(), options.allowRemote, error))
+        {
+            fprintf(stderr, "[headless] %s\n", error.c_str());
+            return 2;
+        }
+    }
+    if(!options.workDir.empty())
+    {
+        config.workDir = fullPath(Utf8ToUtf16(options.workDir));
+        CreateDirectoryW(config.workDir.c_str(), nullptr);
+        DWORD attributes = GetFileAttributesW(config.workDir.c_str());
+        if(config.workDir.empty() || attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            fprintf(stderr, "[headless] could not create the work directory %s\n", options.workDir.c_str());
+            return 2;
+        }
+    }
+    if(!options.logFile.empty())
+    {
+        serveLogFile = _wfsopen(Utf8ToUtf16(options.logFile).c_str(), L"ab", _SH_DENYWR);
+        if(!serveLogFile)
+        {
+            fprintf(stderr, "[headless] could not open the log file %s\n", options.logFile.c_str());
+            return 2;
+        }
+    }
+
+    // One instance per name. Global when allowed, so --stop works across
+    // sessions (a service in session 0, a user's console); else this session.
+    for(bool global : { true, false })
+    {
+        SetLastError(ERROR_SUCCESS);
+        serveStopEvent = CreateEventW(nullptr, TRUE, FALSE, stopEventName(options.name, global).c_str());
+        if(serveStopEvent)
+            break;
+    }
+    if(!serveStopEvent)
+    {
+        fprintf(stderr, "[headless] could not create the stop event (error %lu)\n", GetLastError());
+        return 1;
+    }
+    if(GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        fprintf(stderr, "[headless] a serve instance named \"%s\" is already running\n", options.name.c_str());
+        return 3;
+    }
+
+    if(!JsonProtocol::OpenListeners(config, error))
+    {
+        fprintf(stderr, "[headless] %s\n", error.c_str());
+        serveLog(("[error] " + error + "\n").c_str());
+        return 1;
+    }
+    JsonProtocol::SetNoticeSink(serveNotice);
+    serveMode = true;
+    std::string summary = "instance \"" + options.name + "\"";
+    for(const auto & endpoint : options.listen)
+        summary += ", listening on " + endpoint.text;
+    if(options.listen.empty())
+        summary += ", no listeners (plugin host only)";
+    summary += config.token.empty() ? ", no token" : ", token required";
+    if(!config.workDir.empty())
+        summary += ", work directory " + Utf16ToUtf8(config.workDir);
+    serveNotice("serve", summary.c_str());
+    return -1;
 }
 
 int main(int argc, char* argv[])
@@ -503,6 +926,18 @@ int main(int argc, char* argv[])
     // Construct user directory from executable name
     auto hMainModule = GetModuleHandleW(nullptr);
     const auto startupOptions = ParseHostStartupOptions();
+    jsonMode = startupOptions.json;
+
+    {
+        int wargc = 0;
+        auto wargv = std::unique_ptr<wchar_t* [], decltype(&::LocalFree)>(CommandLineToArgvW(GetCommandLineW(), &wargc), ::LocalFree);
+        if(wargv && wargc >= 2 && _wcsicmp(wargv[1], L"serve") == 0)
+        {
+            int code = prepareServe(wargc, wargv.get(), jsonMode);
+            if(code >= 0)
+                return code;
+        }
+    }
 
     std::wstring userDirectory;
     if(!startupOptions.userDirectory.empty())

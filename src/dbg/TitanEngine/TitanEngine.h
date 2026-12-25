@@ -59,6 +59,8 @@ enum TitanSoftwareBreakpointType
 {
     UE_BREAKPOINT = 0,
     UE_SINGLESHOOT = 1,
+    // Re-arm without EFLAGS.TF. The default re-arm single-steps.
+    UE_BREAKPOINT_NO_TRAP = 0x01000000,
     UE_BREAKPOINT_TYPE_INT3 = 0x10000000,
     UE_BREAKPOINT_TYPE_LONG_INT3 = 0x20000000,
     UE_BREAKPOINT_TYPE_UD2 = 0x30000000,

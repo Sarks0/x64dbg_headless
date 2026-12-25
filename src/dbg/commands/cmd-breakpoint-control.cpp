@@ -62,6 +62,8 @@ static bool cbDisableAllBreakpoints(const BREAKPOINT* bp)
 // Software breakpoints
 bool cbDebugSetBPX(int argc, char* argv[]) //bp addr [,name [,type]]
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     char argaddr[deflen] = "";
@@ -73,7 +75,7 @@ bool cbDebugSetBPX(int argc, char* argv[]) //bp addr [,name [,type]]
     bool has_arg2 = argc > 3;
     if(has_arg2)
         strcpy_s(argtype, argv[3]);
-    if(!has_arg2 && (scmp(argname, "ss") || scmp(argname, "long") || scmp(argname, "ud2")))
+    if(!has_arg2 && (scmp(argname, "ss") || scmp(argname, "long") || scmp(argname, "ud2") || scmp(argname, "notrap")))
     {
         strcpy_s(argtype, argname);
         *argname = 0;
@@ -94,6 +96,9 @@ bool cbDebugSetBPX(int argc, char* argv[]) //bp addr [,name [,type]]
     }
     else
         type |= UE_BREAKPOINT;
+    // API traces pass notrap: re-arm with a one-shot breakpoint, not TF.
+    if(strstr(argtype, "notrap"))
+        type |= UE_BREAKPOINT_NO_TRAP;
     if(strstr(argtype, "long"))
         type |= UE_BREAKPOINT_TYPE_LONG_INT3;
     else if(strstr(argtype, "ud2"))
@@ -390,6 +395,8 @@ static bool cbDisableAllHardwareBreakpoints(const BREAKPOINT* bp)
 
 bool cbDebugSetHardwareBreakpoint(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;
@@ -687,6 +694,8 @@ static bool cbDisableAllMemoryBreakpoints(const BREAKPOINT* bp)
 
 bool cbDebugSetMemoryBpx(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 2))
         return false;
     duint addr;
@@ -758,6 +767,8 @@ bool cbDebugSetMemoryBpx(int argc, char* argv[])
 
 bool cbDebugSetMemoryRangeBpx(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     if(IsArgumentsLessThan(argc, 3))
         return false;
 
