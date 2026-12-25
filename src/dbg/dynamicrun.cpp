@@ -1170,7 +1170,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
     }
     if(!HeadlessBatch::CanLaunchNative(options.file))
     {
-        puts("The file is not a native PE for this build's architecture.");
+        puts("The file is not a native or .NET PE for this build's architecture.");
         return 3;
     }
 

@@ -166,16 +166,36 @@ namespace
         return ok;
     }
 
-    // auto falls back to a process only for a PE the loader can run in this build.
+    // auto falls back to a process only for a PE this build can launch:
+    // native images plus the .NET flavors cmd-debug-control accepts.
     // A file the static mapper rejected for its format or architecture is not
     // launched.
     bool canLaunchNative(const String & file)
     {
         auto arch = GetPeArch(StringUtils::Utf8ToUtf16(file).c_str());
 #ifdef _WIN64
-        return arch == PeArch::Native64;
+        switch(arch)
+        {
+        case PeArch::Native64:
+        case PeArch::Dotnet64:
+        case PeArch::DotnetAnyCpu:
+            return true;
+        default:
+            return false;
+        }
 #else
-        return arch == PeArch::Native86;
+        switch(arch)
+        {
+        case PeArch::Native86:
+        case PeArch::Dotnet86:
+        case PeArch::DotnetAnyCpuPrefer32:
+            return true;
+        case PeArch::DotnetAnyCpu:
+            // On 64-bit Windows x32dbg maps AnyCPU to Dotnet64 and asks for x64dbg.
+            return !IsWow64();
+        default:
+            return false;
+        }
 #endif
     }
 

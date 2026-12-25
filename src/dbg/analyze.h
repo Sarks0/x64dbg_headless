@@ -13,7 +13,7 @@ namespace HeadlessBatch
 {
     // Create the process and stop at the system breakpoint.
     bool OpenSuspended(const String & file, const String & arguments);
-    // A PE the Windows loader accepts for this build's architecture.
+    // A native or .NET PE this build can launch.
     bool CanLaunchNative(const String & file);
     // Run each line of a file as a debugger command; stop at the first failure.
     bool RunScriptLines(const String & script, String & error);
