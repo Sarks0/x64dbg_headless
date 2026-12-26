@@ -514,6 +514,8 @@ extern "C" __declspec(dllexport) void* _gui_sendmessage(GUIMSG type, void* param
         {
         case GUI_DISASSEMBLY:
             p = guistate.disasm;
+            if(!p)
+                p = DbgValFromString("cip");
             break;
         case GUI_DUMP:
             p = guistate.dump;

@@ -502,6 +502,7 @@ bool DbgOpenStaticSession(const char* path, duint base)
 
     MemSetProvider(&gFile);
     bIsDebugging = true;
+    lock(WAITID_RUN);
     dbgsetdebuggedbase(gFile.imageBase());
     strcpy_s(szDebuggeePath, fullUtf8.c_str());
     if(!ModLoad(gFile.imageBase(), gFile.imageSize(), fullUtf8.c_str(), false))
@@ -526,6 +527,7 @@ void DbgCloseStaticSession()
     duint base = gFile.imageBase();
     gOpen = false;
     bIsDebugging = false;
+    unlock(WAITID_RUN);
     dbgsetdebuggedbase(0);
     szDebuggeePath[0] = '\0';
     if(MemGetProvider() == &gFile)

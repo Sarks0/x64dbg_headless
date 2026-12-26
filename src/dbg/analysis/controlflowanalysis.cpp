@@ -193,7 +193,9 @@ void ControlFlowAnalysis::BasicBlocks()
         auto next = std::next(i);
         if(next != mBlockStarts.end())
             nextStart = *next;
-        for(duint addr = start, prevaddr; addr < mBase + mSize;)
+        bool ended = false;
+        duint prevaddr = start;
+        for(duint addr = start; addr < mBase + mSize;)
         {
             prevaddr = addr;
             if(mZydis.Disassemble(addr, translateAddr(addr), MAX_DISASM_BUFFER))
@@ -201,6 +203,7 @@ void ControlFlowAnalysis::BasicBlocks()
                 if(mZydis.IsRet())
                 {
                     insertBlock(BasicBlock(start, addr, 0, 0)); //leaf block
+                    ended = true;
                     break;
                 }
                 else if(mZydis.IsJump() || mZydis.IsLoop())
@@ -210,6 +213,7 @@ void ControlFlowAnalysis::BasicBlocks()
                     insertBlock(BasicBlock(start, addr, dest1, dest2));
                     insertParent(dest1, start);
                     insertParent(dest2, start);
+                    ended = true;
                     break;
                 }
                 addr += mZydis.Size();
@@ -220,9 +224,12 @@ void ControlFlowAnalysis::BasicBlocks()
             {
                 insertBlock(BasicBlock(start, prevaddr, 0, nextStart));
                 insertParent(nextStart, start);
+                ended = true;
                 break;
             }
         }
+        if(!ended)
+            insertBlock(BasicBlock(start, prevaddr, 0, 0));
     }
     mBlockStarts.clear();
 
