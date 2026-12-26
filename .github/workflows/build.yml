@@ -1,6 +1,10 @@
 name: Build
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [development]
+  pull_request:
+  workflow_dispatch:
 
 # Automatically cancel previous runs of this workflow on the same branch
 concurrency:
@@ -9,8 +13,6 @@ concurrency:
 
 jobs:
   cmake:
-    # Skip building pull requests from the same repository
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -43,8 +45,6 @@ jobs:
           retention-days: 1
 
   docs:
-    # Skip building pull requests from the same repository
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: windows-latest
     steps:
       - name: Checkout
