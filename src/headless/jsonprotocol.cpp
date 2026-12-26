@@ -1294,8 +1294,8 @@ namespace JsonProtocol
                 if(rejected)
                 {
                     const char* message = strcmp(rejectCode, "busy") == 0
-                        ? "another client is connected; one client at a time"
-                        : "the server is stopping";
+                                          ? "another client is connected; one client at a time"
+                                          : "the server is stopping";
                     writeLine(rejected, Json::ErrorResponse("null", rejectCode, message));
                     rejected->close();
                     continue;

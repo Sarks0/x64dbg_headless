@@ -74,7 +74,7 @@ namespace
         "                          [--trace-api <module!function,...|@common>] [--trace-api-file <file>]\n"
         "                          [--trace-max-hits <n>] [--hide] [--watchdog <seconds>]";
 
-    JSON hexJson(duint value)
+    JSON runHexJson(duint value)
     {
         char buffer[32];
         sprintf_s(buffer, "0x%llx", (unsigned long long)value);
@@ -323,8 +323,8 @@ namespace
             }
             if(data->CreateProcessInfo)
             {
-                json_object_set_new(item, "base", hexJson((duint)data->CreateProcessInfo->lpBaseOfImage));
-                json_object_set_new(item, "entry", hexJson((duint)data->CreateProcessInfo->lpStartAddress));
+                json_object_set_new(item, "base", runHexJson((duint)data->CreateProcessInfo->lpBaseOfImage));
+                json_object_set_new(item, "entry", runHexJson((duint)data->CreateProcessInfo->lpStartAddress));
             }
             if(data->DebugFileName)
                 json_object_set_new(item, "path", json_string(data->DebugFileName));
@@ -339,7 +339,7 @@ namespace
             {
                 gExitCode = data->ExitProcess->dwExitCode;
                 json_object_set_new(item, "code", json_integer(data->ExitProcess->dwExitCode));
-                json_object_set_new(item, "code_hex", hexJson(data->ExitProcess->dwExitCode));
+                json_object_set_new(item, "code_hex", runHexJson(data->ExitProcess->dwExitCode));
             }
             record(item);
             gSawExit = true;
@@ -351,7 +351,7 @@ namespace
             JSON item = newEvent("create_thread");
             json_object_set_new(item, "tid", json_integer(data->dwThreadId));
             if(data->CreateThread)
-                json_object_set_new(item, "start", hexJson((duint)data->CreateThread->lpStartAddress));
+                json_object_set_new(item, "start", runHexJson((duint)data->CreateThread->lpStartAddress));
             record(item);
             break;
         }
@@ -375,11 +375,11 @@ namespace
             if(data->modname)
                 json_object_set_new(item, "name", json_string(data->modname));
             if(data->LoadDll)
-                json_object_set_new(item, "base", hexJson((duint)data->LoadDll->lpBaseOfDll));
+                json_object_set_new(item, "base", runHexJson((duint)data->LoadDll->lpBaseOfDll));
             if(data->modInfo)
             {
                 if(data->modInfo->ImageSize)
-                    json_object_set_new(item, "size", hexJson(data->modInfo->ImageSize));
+                    json_object_set_new(item, "size", runHexJson(data->modInfo->ImageSize));
                 if(data->modInfo->LoadedImageName[0])
                     json_object_set_new(item, "path", json_string(data->modInfo->LoadedImageName));
             }
@@ -391,7 +391,7 @@ namespace
             auto data = (PLUG_CB_UNLOADDLL*)info;
             JSON item = newEvent("unload_dll");
             if(data->UnloadDll)
-                json_object_set_new(item, "base", hexJson((duint)data->UnloadDll->lpBaseOfDll));
+                json_object_set_new(item, "base", runHexJson((duint)data->UnloadDll->lpBaseOfDll));
             record(item);
             break;
         }
@@ -415,16 +415,16 @@ namespace
                 break;
             const auto & exceptionRecord = data->Exception->ExceptionRecord;
             JSON item = newEvent("exception");
-            json_object_set_new(item, "code", hexJson(exceptionRecord.ExceptionCode));
-            json_object_set_new(item, "address", hexJson((duint)exceptionRecord.ExceptionAddress));
+            json_object_set_new(item, "code", runHexJson(exceptionRecord.ExceptionCode));
+            json_object_set_new(item, "address", runHexJson((duint)exceptionRecord.ExceptionAddress));
             json_object_set_new(item, "first_chance", json_boolean(data->Exception->dwFirstChance != 0));
-            json_object_set_new(item, "flags", hexJson(exceptionRecord.ExceptionFlags));
+            json_object_set_new(item, "flags", runHexJson(exceptionRecord.ExceptionFlags));
             JSON parameters = json_array();
             DWORD count = exceptionRecord.NumberParameters;
             if(count > EXCEPTION_MAXIMUM_PARAMETERS)
                 count = EXCEPTION_MAXIMUM_PARAMETERS;
             for(DWORD i = 0; i < count; i++)
-                json_array_append_new(parameters, hexJson(exceptionRecord.ExceptionInformation[i]));
+                json_array_append_new(parameters, runHexJson(exceptionRecord.ExceptionInformation[i]));
             json_object_set_new(item, "parameters", parameters);
             record(item);
             break;
@@ -441,7 +441,7 @@ namespace
                 break;
             JSON item = newEvent("breakpoint");
             json_object_set_new(item, "type", json_string(breakpointType(bp.type)));
-            json_object_set_new(item, "address", hexJson(bp.addr));
+            json_object_set_new(item, "address", runHexJson(bp.addr));
             json_object_set_new(item, "hit_count", json_integer(bp.hitCount));
             if(bp.name[0])
                 json_object_set_new(item, "name", json_string(bp.name));
@@ -611,7 +611,7 @@ namespace
         return ok;
     }
 
-    String fullPath(const String & path)
+    String runFullPath(const String & path)
     {
         wchar_t buffer[MAX_PATH * 2] = L"";
         DWORD length = GetFullPathNameW(StringUtils::Utf8ToUtf16(path).c_str(), _countof(buffer), buffer, nullptr);
@@ -1158,7 +1158,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
         puts(error.c_str());
         return error == Usage ? 0 : 3;
     }
-    options.file = fullPath(options.file);
+    options.file = runFullPath(options.file);
     if(!FileExists(options.file.c_str()))
     {
         printf("File does not exist: %s\n", options.file.c_str());
@@ -1202,7 +1202,7 @@ int RunDynamicCommand(int argc, const char* const* argv)
     // The session reads and writes only --db, or a temporary database that is
     // deleted afterwards. A database from an earlier run of a same-named
     // sample (with its breakpoints) is never loaded.
-    String database = options.db.empty() ? temporaryDatabase() : fullPath(options.db);
+    String database = options.db.empty() ? temporaryDatabase() : runFullPath(options.db);
     if(database.empty() || database.size() >= deflen)
     {
         puts("Could not choose a database file.");
@@ -1295,8 +1295,8 @@ int RunDynamicCommand(int argc, const char* const* argv)
                 if(!crash && !last.dwFirstChance && last.ExceptionRecord.ExceptionCode)
                 {
                     crash = json_object();
-                    json_object_set_new(crash, "code", hexJson(last.ExceptionRecord.ExceptionCode));
-                    json_object_set_new(crash, "address", hexJson((duint)last.ExceptionRecord.ExceptionAddress));
+                    json_object_set_new(crash, "code", runHexJson(last.ExceptionRecord.ExceptionCode));
+                    json_object_set_new(crash, "address", runHexJson((duint)last.ExceptionRecord.ExceptionAddress));
                     json_object_set_new(crash, "t_ms", json_integer((json_int_t)(GetTickCount64() - gStartTick)));
                     DynamicCollect::CollectAtCrash();
                     cmddirectexec("con 1");

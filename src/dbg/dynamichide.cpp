@@ -42,7 +42,7 @@ namespace
         uint32_t answered = 0;
     };
 
-    struct State
+    struct HideState
     {
         bool applied = false;
         bool registered = false;
@@ -57,7 +57,7 @@ namespace
         std::set<DWORD> hiddenThreads; // threads whose hide request was skipped
     };
 
-    State gState;
+    HideState gHideState;
 
     const uint32_t FilteredExceptions[] = { RunHide::StatusInvalidHandle, RunHide::StatusHandleNotClosable };
 
@@ -162,8 +162,8 @@ namespace
                 return false;
             if(!emulateReturn(RunHide::StatusSuccess, argCount))
                 return false;
-            std::lock_guard<std::mutex> guard(gState.lock);
-            gState.hiddenThreads.insert(threadId);
+            std::lock_guard<std::mutex> guard(gHideState.lock);
+            gHideState.hiddenThreads.insert(threadId);
             return true;
         }
 
@@ -174,8 +174,8 @@ namespace
             DWORD threadId = sampleThreadId(handle);
             bool skipped = false;
             {
-                std::lock_guard<std::mutex> guard(gState.lock);
-                skipped = threadId && gState.hiddenThreads.count(threadId) != 0;
+                std::lock_guard<std::mutex> guard(gHideState.lock);
+                skipped = threadId && gHideState.hiddenThreads.count(threadId) != 0;
             }
             if(!RunHide::AnswerQueryThreadHide(uint32_t(infoClass), uint32_t(length), skipped, reply))
                 return false;
@@ -197,31 +197,31 @@ namespace
         size_t argCount = 0;
         size_t index = 0;
         {
-            std::lock_guard<std::mutex> guard(gState.lock);
-            for(index = 0; index < gState.hooks.size(); index++)
-                if(gState.hooks[index].address == address && strcmp(gState.hooks[index].status, "set") == 0)
+            std::lock_guard<std::mutex> guard(gHideState.lock);
+            for(index = 0; index < gHideState.hooks.size(); index++)
+                if(gHideState.hooks[index].address == address && strcmp(gHideState.hooks[index].status, "set") == 0)
                     break;
-            if(index == gState.hooks.size())
+            if(index == gHideState.hooks.size())
                 return;
-            gState.hooks[index].hits++;
-            kind = gState.hooks[index].kind;
-            argCount = gState.hooks[index].argCount;
+            gHideState.hooks[index].hits++;
+            kind = gHideState.hooks[index].kind;
+            argCount = gHideState.hooks[index].argCount;
         }
         if(handleHook(kind, argCount))
         {
-            std::lock_guard<std::mutex> guard(gState.lock);
-            gState.hooks[index].answered++;
+            std::lock_guard<std::mutex> guard(gHideState.lock);
+            gHideState.hooks[index].answered++;
         }
     }
 
     void resetHooks()
     {
-        std::lock_guard<std::mutex> guard(gState.lock);
-        gState.hooks.clear();
-        gState.hooks.push_back(Hook{ "ntdll!NtQueryInformationProcess", HookKind::QueryProcess, 5 });
-        gState.hooks.push_back(Hook{ "ntdll!NtSetInformationThread", HookKind::SetThread, 4 });
-        gState.hooks.push_back(Hook{ "ntdll!NtQueryInformationThread", HookKind::QueryThread, 5 });
-        gState.hiddenThreads.clear();
+        std::lock_guard<std::mutex> guard(gHideState.lock);
+        gHideState.hooks.clear();
+        gHideState.hooks.push_back(Hook{ "ntdll!NtQueryInformationProcess", HookKind::QueryProcess, 5 });
+        gHideState.hooks.push_back(Hook{ "ntdll!NtSetInformationThread", HookKind::SetThread, 4 });
+        gHideState.hooks.push_back(Hook{ "ntdll!NtQueryInformationThread", HookKind::QueryThread, 5 });
+        gHideState.hiddenThreads.clear();
     }
 }
 
@@ -231,25 +231,25 @@ namespace DynamicHide
     {
         wchar_t previous[256] = L"";
         DWORD length = GetEnvironmentVariableW(L"_NO_DEBUG_HEAP", previous, _countof(previous));
-        gState.hadEnvironment = length > 0 && length < _countof(previous);
-        gState.previousEnvironment = gState.hadEnvironment ? previous : L"";
+        gHideState.hadEnvironment = length > 0 && length < _countof(previous);
+        gHideState.previousEnvironment = gHideState.hadEnvironment ? previous : L"";
         // CreateProcess without an environment block hands this process's
         // environment to the sample, and the loader then skips the debug heap.
-        gState.environmentSet = SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", L"1") != FALSE;
+        gHideState.environmentSet = SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", L"1") != FALSE;
     }
 
     void RestoreEnvironment()
     {
-        if(!gState.environmentSet)
+        if(!gHideState.environmentSet)
             return;
-        SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", gState.hadEnvironment ? gState.previousEnvironment.c_str() : nullptr);
+        SetEnvironmentVariableW(L"_NO_DEBUG_HEAP", gHideState.hadEnvironment ? gHideState.previousEnvironment.c_str() : nullptr);
     }
 
     void Apply()
     {
         resetHooks();
-        gState.peb = DebugHidePeb();
-        if(!gState.peb)
+        gHideState.peb = DebugHidePeb();
+        if(!gHideState.peb)
             dputs("Could not clear the debugger flags in the PEB.");
 
         for(uint32_t code : FilteredExceptions)
@@ -261,13 +261,13 @@ namespace DynamicHide
             filter.handledBy = ExceptionHandledBy::Debugger;
             dbginsertexceptionfilter(filter);
         }
-        gState.filtersAdded = true;
+        gHideState.filtersAdded = true;
 
         std::vector<std::pair<size_t, String>> targets;
         {
-            std::lock_guard<std::mutex> guard(gState.lock);
-            for(size_t i = 0; i < gState.hooks.size(); i++)
-                targets.emplace_back(i, gState.hooks[i].api);
+            std::lock_guard<std::mutex> guard(gHideState.lock);
+            for(size_t i = 0; i < gHideState.hooks.size(); i++)
+                targets.emplace_back(i, gHideState.hooks[i].api);
         }
         for(const auto & target : targets)
         {
@@ -275,25 +275,25 @@ namespace DynamicHide
             RunCollect::ParseApiSpec(target.second, spec);
             duint address = DynamicCollect::ResolveExport("ntdll.dll", spec.function);
             const char* status = address ? DynamicCollect::SetBreakpoint(address, String(DynamicCollect::BreakpointPrefix) + "hide:" + spec.function, false) : "unresolved";
-            std::lock_guard<std::mutex> guard(gState.lock);
-            gState.hooks[target.first].address = address;
-            gState.hooks[target.first].status = status;
+            std::lock_guard<std::mutex> guard(gHideState.lock);
+            gHideState.hooks[target.first].address = address;
+            gHideState.hooks[target.first].status = status;
         }
         pluginregistercallback(HideHandle, CB_BREAKPOINT, cbHide);
-        gState.registered = true;
-        gState.applied = true;
+        gHideState.registered = true;
+        gHideState.applied = true;
     }
 
     void Stop()
     {
-        if(gState.registered)
+        if(gHideState.registered)
         {
             pluginunregistercallback(HideHandle, CB_BREAKPOINT);
-            gState.registered = false;
+            gHideState.registered = false;
         }
         // The debug loop reads the filter list without a lock, so only touch
         // it once the session is over.
-        if(gState.filtersAdded && !dbgisdebugging())
+        if(gHideState.filtersAdded && !dbgisdebugging())
         {
             for(uint32_t code : FilteredExceptions)
             {
@@ -301,24 +301,24 @@ namespace DynamicHide
                 range.start = range.end = code;
                 dbgremoveexceptionfilter(range);
             }
-            gState.filtersAdded = false;
+            gHideState.filtersAdded = false;
         }
     }
 
     void Report(json_t* root)
     {
-        if(!gState.applied)
+        if(!gHideState.applied)
             return;
         JSON hide = json_object();
-        json_object_set_new(hide, "peb", json_boolean(gState.peb));
-        json_object_set_new(hide, "no_debug_heap", json_boolean(gState.environmentSet));
+        json_object_set_new(hide, "peb", json_boolean(gHideState.peb));
+        json_object_set_new(hide, "no_debug_heap", json_boolean(gHideState.environmentSet));
         JSON filters = json_array();
         for(uint32_t code : FilteredExceptions)
             json_array_append_new(filters, json_string(RunCollect::Hex(code).c_str()));
         json_object_set_new(hide, "swallowed_exceptions", filters);
         JSON hooks = json_array();
-        std::lock_guard<std::mutex> guard(gState.lock);
-        for(const auto & hook : gState.hooks)
+        std::lock_guard<std::mutex> guard(gHideState.lock);
+        for(const auto & hook : gHideState.hooks)
         {
             JSON item = json_object();
             json_object_set_new(item, "api", json_string(hook.api));
@@ -328,7 +328,7 @@ namespace DynamicHide
             json_array_append_new(hooks, item);
         }
         json_object_set_new(hide, "hooks", hooks);
-        json_object_set_new(hide, "threads_hide_skipped", json_integer((json_int_t)gState.hiddenThreads.size()));
+        json_object_set_new(hide, "threads_hide_skipped", json_integer((json_int_t)gHideState.hiddenThreads.size()));
         json_object_set_new(root, "hide", hide);
     }
 }
