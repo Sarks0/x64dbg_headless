@@ -4,6 +4,12 @@
 #include "_global.h"
 #include "patternfind.h"
 
+class IMemoryProvider;
+IMemoryProvider* MemGetProvider();
+void MemSetProvider(IMemoryProvider* provider);
+bool MemHasStaticProvider();
+bool MemRejectStaticExecution();
+
 struct SimplePage;
 void MemUpdateMap();
 void MemUpdateMapAsync();

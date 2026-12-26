@@ -31,6 +31,13 @@ enum class ExceptionHandledBy
     Debuggee
 };
 
+enum class PauseRequestAction
+{
+    ArmBreakpoint,
+    AlreadyArmed,
+    EscalateBreakIn
+};
+
 //structures
 struct INIT_STRUCT
 {
@@ -73,6 +80,11 @@ typedef struct _THREADNAME_INFO
 void dbginit();
 void dbgstop();
 duint dbgdebuggedbase();
+void dbgsetdebuggedbase(duint base);
+// headless run assigns the new process to a kill-on-close job. The hook runs
+// on the CreateProcess handle, before DebugLoop continues the process.
+void dbgsetprocesscontain(bool (*contain)(HANDLE process));
+bool dbgprocesscontainfailed();
 duint dbggettimewastedcounter();
 bool dbgisrunning();
 bool dbgisdebugging();
@@ -80,7 +92,9 @@ bool dbgisdll();
 void dbgsetattachevent(HANDLE handle);
 DWORD dbggetattachmainthread();
 void dbgclearattachmainthread();
-duint dbggetdbgeventcount();
+PauseRequestAction dbgbeginpauserequest(uint64_t & generation);
+void dbgrecordpausebreakpoint(uint64_t generation, duint addr);
+void dbgclearpendingpause(bool deleteBreakpoint);
 bool dbgspawnbreakinthread();
 void dbgsetresumetid(duint tid);
 void DebugUpdateGui(duint disasm_addr, bool stack);
@@ -97,6 +111,11 @@ void dbgsetsteprepeat(bool steppingIn, duint repeat);
 void dbgsetfreezestack(bool freeze);
 void dbgclearexceptionfilters();
 void dbgaddexceptionfilter(ExceptionFilter filter);
+// Insert ahead of every other filter, so it wins for the codes it covers.
+// Call only while the debuggee is paused: the debug loop reads the list unlocked.
+void dbginsertexceptionfilter(ExceptionFilter filter);
+// Remove the first filter with exactly this range.
+void dbgremoveexceptionfilter(ExceptionRange range);
 const ExceptionFilter & dbggetexceptionfilter(unsigned int exception);
 bool dbgcmdnew(const char* name, CBCOMMAND cbCommand, bool debugonly);
 bool dbgcmddel(const char* name);

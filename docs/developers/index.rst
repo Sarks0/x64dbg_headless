@@ -15,4 +15,6 @@ This section contains documentation intended to help developers to write code re
    functions/index
    tracefile
    headless-engine
+   headless-protocol
+   headless-serve
    headless-session-inventory

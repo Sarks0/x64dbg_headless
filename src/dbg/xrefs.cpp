@@ -1,6 +1,9 @@
 #include "xrefs.h"
 #include "addrinfo.h"
 #include "database_cb_batcher.h"
+#include "module.h"
+
+#include <vector>
 
 struct XREFSINFO : AddrInfo
 {
@@ -232,4 +235,25 @@ void XrefCacheLoad(JSON Root)
 void XrefClear(bool Terminating)
 {
     xrefs.Clear(Terminating);
+}
+
+void XrefEnumerate(std::vector<XrefEdgeView> & edges)
+{
+    edges.clear();
+    std::vector<XREFSINFO> list;
+    xrefs.GetList(list);
+    for(const auto & info : list)
+    {
+        auto base = ModBaseFromName(info.mod().c_str());
+        if(!base)
+            continue;
+        for(const auto & reference : info.references)
+        {
+            XrefEdgeView edge;
+            edge.target = base + info.addr;
+            edge.from = base + reference.second.addr;
+            edge.type = reference.second.type;
+            edges.push_back(edge);
+        }
+    }
 }

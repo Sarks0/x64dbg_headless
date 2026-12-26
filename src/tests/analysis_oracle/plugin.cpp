@@ -8,8 +8,6 @@
 #include "_scriptapi_function.h"
 #include "_scriptapi_module.h"
 #include "bridgemain.h"
-#include "module.h"
-#include "threading.h"
 
 namespace
 {
@@ -27,22 +25,34 @@ namespace
 
     bool findImport(duint base, const char* symbol, ImportHit & hit)
     {
-        SHARED_ACQUIRE(LockModules);
-        auto info = ModInfoFromAddr(base);
-        if(!info)
+        Script::Module::ModuleInfo mod = {};
+        if(!Script::Module::InfoFromAddr(base, &mod))
             return false;
-        for(const auto & entry : info->imports)
+        ListInfo list = {};
+        if(!Script::Module::GetImports(&mod, &list) || !list.data)
+            return false;
+        auto entries = (Script::Module::ModuleImport*)list.data;
+        bool found = false;
+        for(int i = 0; i < list.count; i++)
         {
-            if(_stricmp(entry.name.c_str(), symbol) != 0)
+            if(_stricmp(entries[i].name, symbol) != 0)
                 continue;
-            if(entry.moduleIndex >= info->importModules.size())
-                return false;
-            hit.dll = info->importModules[entry.moduleIndex];
-            hit.name = entry.name;
-            hit.iatRva = entry.iatRva;
-            return true;
+            if(!entries[i].iatVa)
+                break;
+            duint target = 0;
+            char moduleName[MAX_MODULE_SIZE] = "";
+            if(!DbgMemRead(entries[i].iatVa, &target, sizeof(target)) || !target)
+                break;
+            if(!Script::Module::NameFromAddr(target, moduleName))
+                break;
+            hit.dll = moduleName;
+            hit.name = entries[i].name;
+            hit.iatRva = entries[i].iatRva;
+            found = true;
+            break;
         }
-        return false;
+        BridgeFree(list.data);
+        return found;
     }
 
     bool findExport(const Script::Module::ModuleInfo & mod, const char* name, duint & rva)

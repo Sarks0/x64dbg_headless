@@ -50,4 +50,6 @@ These stay behind the process provider. Static mode should reject the commands t
 - `VirtualQueryEx` also appears in the memory map and the module-load fallback (`src/dbg/memory.cpp`, `src/dbg/module.cpp`).
 - Stepping, breakpoints, and tracing write the debuggee and require a thread context.
 
-`src/tests/run.py` knows a `StaticEngine` value. That selects `StaticEngine\TitanEngine.dll` as the debug engine. It is not the file-backed provider.
+`initstatic <file> [, base]` opens that session. It maps the PE, loads the module from the file, fills the memory map from the static provider, and points the disassembly at the entry point. `stop` closes it. `src/tests/static_oracle` runs `cfanal` there without a process.
+
+`src/tests/run.py` knows a `StaticEngine` value. That selects `StaticEngine\TitanEngine.dll` as the debug engine. It is not this file-backed provider.

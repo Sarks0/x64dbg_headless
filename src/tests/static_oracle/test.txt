@@ -1,0 +1,2 @@
+initstatic tests/static_oracle.exe
+staticcheck

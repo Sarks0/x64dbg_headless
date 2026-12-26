@@ -17,6 +17,7 @@
 #include "watch.h"
 #include "plugin_loader.h"
 #include "testing.h"
+#include "analyze.h"
 #include "_dbgfunctions.h"
 #include "_exports.h"
 #include <zydis_wrapper.h>
@@ -144,6 +145,7 @@ static void registercommands()
 
     //debug control
     dbgcmdnew("InitDebug,init,initdbg", cbDebugInit, false); //init debugger arg1:exefile,[arg2:commandline]
+    dbgcmdnew("initstatic", cbDebugInitStatic, false); //map a PE without creating a process. arg1:exefile,[arg2:base]
     dbgcmdnew("StopDebug,stop,dbgstop", cbDebugStop, true); //stop debugger
     dbgcmdnew("AttachDebugger,attach", cbDebugAttach, false); //attach
     dbgcmdnew("DetachDebugger,detach", cbDebugDetach, true); //detach
@@ -719,6 +721,7 @@ public:
     String userDir;
     std::vector<std::string> plugins;
     bool testing = false;
+    bool json = false;
     bool help = false;
 
     CommandlineArguments() : ArgumentParser(ArchValue("x32dbg", "x64dbg"))
@@ -736,6 +739,7 @@ public:
         addString("-cf", commandFile, "Specifies the path and name of a script file. This script file is executed as soon as the debugger is started.");
         addStrings("-plugin", plugins, "Preload a plugin by direct path. Can be specified multiple times.");
         addBool("-testing", testing, "Enable one-shot testing mode.");
+        addBool("-json", json, "headless: JSON-lines protocol on stdin/stdout. This is handled by the host and is accepted here for completeness.");
 
         addString("-p", pid, "Alias for -pid.");
         addString("-a", pid, "Alias for -pid.");
@@ -744,6 +748,12 @@ public:
         addBool("-help", help, "Show this message.");
     }
 };
+
+static bool gRunAnalyze = false;
+static std::vector<String> gAnalyzeArgs;
+// Batch commands skip plugins unless asked (--load-plugins): a plugin that
+// owns a port or pipe, such as an MCP bridge, belongs to the serving instance.
+static bool gLoadPlugins = true;
 
 static const char* parseCommandlineArguments(CommandlineArguments & args)
 {
@@ -755,6 +765,34 @@ static const char* parseCommandlineArguments(CommandlineArguments & args)
     {
         argvS[i] = StringUtils::Utf16ToUtf8(argvW[i]);
         argvA[i] = argvS[i].c_str();
+    }
+
+    if(argc >= 2 && (_stricmp(argvA[1], "analyze") == 0 || _stricmp(argvA[1], "export") == 0 || _stricmp(argvA[1], "script") == 0 || _stricmp(argvA[1], "run") == 0))
+    {
+        gRunAnalyze = true;
+        gLoadPlugins = false;
+        gAnalyzeArgs.clear();
+        for(int i = 1; i < argc; i++)
+        {
+            if(i > 1 && strcmp(argvA[i], "--load-plugins") == 0 && strcmp(argvA[i - 1], "--args") != 0)
+            {
+                gLoadPlugins = true;
+                continue;
+            }
+            gAnalyzeArgs.push_back(argvA[i]);
+        }
+        return nullptr;
+    }
+
+    // "serve" belongs to the headless host, which has checked its options.
+    if(argc >= 2 && _stricmp(argvA[1], "serve") == 0)
+    {
+        for(int i = 2; i < argc; i++)
+        {
+            if(strcmp(argvA[i], "--no-plugins") == 0)
+                gLoadPlugins = false;
+        }
+        return nullptr;
     }
 
     try
@@ -784,6 +822,15 @@ static String resolveWorkingDirectory(const CommandlineArguments & args)
 
 static const char* applyCommandlineArguments(const CommandlineArguments & args)
 {
+    if(gRunAnalyze)
+    {
+        std::vector<const char*> argv;
+        argv.reserve(gAnalyzeArgs.size());
+        for(const auto & arg : gAnalyzeArgs)
+            argv.push_back(arg.c_str());
+        ExitProcess(RunAnalyzeCommand((int)argv.size(), argv.empty() ? nullptr : argv.data()));
+    }
+
     auto workingDir = resolveWorkingDirectory(args);
 
     for(const auto & plugin : args.plugins)
@@ -963,6 +1010,8 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit(bool blocking)
     bIsStopped = false;
     if(args.testing)
         dputs(QT_TRANSLATE_NOOP("DBG", "Testing mode enabled, skipping default plugin autoload..."));
+    else if(!gLoadPlugins)
+        dputs(QT_TRANSLATE_NOOP("DBG", "Skipping plugin autoload (batch command without --load-plugins, or serve --no-plugins)..."));
     else
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Loading plugins..."));

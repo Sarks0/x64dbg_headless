@@ -1,6 +1,10 @@
 name: Cross
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [development]
+  pull_request:
+  workflow_dispatch:
 
 # Automatically cancel previous runs of this workflow on the same branch
 concurrency:
@@ -9,8 +13,6 @@ concurrency:
 
 jobs:
   cmake:
-    # Skip building pull requests from the same repository
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
     strategy:
       fail-fast: false
       matrix:
@@ -57,8 +59,6 @@ jobs:
           ctest --output-on-failure --no-tests=error --timeout 120
 
   appimage:
-    # Skip building pull requests from the same repository
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/x64dbg/x64dbg/qt5-appimage

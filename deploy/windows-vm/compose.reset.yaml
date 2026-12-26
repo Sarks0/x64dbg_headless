@@ -1,0 +1,14 @@
+# Reset mode: a clean VM for every client session, with no host-side tooling.
+# The container restores golden/ into storage/ each time it starts, and the VM
+# (staged with scripts/stage.sh --power-off-on-exit) powers off when serve
+# stops, after a client sends "shutdown" or a sample kills serve. The restart
+# policy starts it again. Save golden/ first (README, "Reset mode").
+#
+#   docker compose -f compose.yaml -f compose.reset.yaml up -d
+services:
+  x64dbg-vm:
+    entrypoint: ["/bin/sh", "/restore-entry.sh"]
+    restart: always
+    volumes:
+      - ./golden:/golden:ro
+      - ./scripts/restore-entry.sh:/restore-entry.sh:ro

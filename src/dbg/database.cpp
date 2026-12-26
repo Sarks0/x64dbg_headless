@@ -16,8 +16,12 @@
 #include "watch.h"
 #include "commandline.h"
 #include "database.h"
+#include "debugger.h"
+#include "module.h"
+#include "sha256.h"
 #include "threading.h"
 #include "filehelper.h"
+#include "../headless/workdir.h"
 #include "xrefs.h"
 #include "TraceRecord.h"
 #include "encodemap.h"
@@ -42,8 +46,21 @@ duint dbhash = 0;
 \brief Path of the current program database. UTF-8 encoding.
 */
 char dbpath[deflen];
+static bool dbSaveImageIdentity = false;
+static char dbpathOverride[deflen] = "";
 
-void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
+void DbSetSaveImageIdentity(bool enabled)
+{
+    dbSaveImageIdentity = enabled;
+}
+
+void DbSetPathOverride(const char* path)
+{
+    EXCLUSIVE_ACQUIRE(LockDatabase);
+    strcpy_s(dbpathOverride, path ? path : "");
+}
+
+bool DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression)
 {
     EXCLUSIVE_ACQUIRE(LockDatabase);
 
@@ -121,15 +138,39 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             json_object_set_new(root, "hashAlgorithm", json_string("murmurhash"));
             json_object_set_new(root, "hash", json_hex(dbhash));
         }
+
+        // Image identity for headless export/script reopen. A GUI session does not
+        // write it: it would put an absolute path in a .dd that users share, and
+        // hash the whole file on every save.
+        char sha256[65] = "";
+        char modulePath[MAX_PATH] = "";
+        duint imageBase = 0;
+        duint base = dbSaveImageIdentity ? dbgdebuggedbase() : 0;
+        if(base)
+        {
+            imageBase = base;
+            SHARED_ACQUIRE(LockModules);
+            if(auto info = ModInfoFromAddr(base))
+                strcpy_s(modulePath, info->path);
+        }
+        if(modulePath[0])
+        {
+            json_object_set_new(root, "path", json_string(modulePath));
+            json_object_set_new(root, "base", json_hex(imageBase));
+            if(Sha256OfFile(modulePath, sha256))
+                json_object_set_new(root, "sha256", json_string(sha256));
+        }
     }
 
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
-    if(!dbfile)
+    // A run refuses junctions. CopyFileW and the compressor reopen the path,
+    // which would follow a link planted in place of the database.
+    if(!dbfile && !Serve::RunOutputNoFollow())
         CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
     if(json_object_size(root))
     {
         auto dumpSuccess = false;
-        auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        auto hFile = Serve::CreateOutputFile(wdbpath.c_str());
         if(hFile != INVALID_HANDLE_VALUE)
         {
             BufferedWriter bufWriter(hFile);
@@ -144,10 +185,10 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
             String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
             dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file !(GetLastError() = %s)\n"), error.c_str());
             json_decref(root);
-            return;
+            return false;
         }
 
-        if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false))
+        if(!disablecompression && !Serve::RunOutputNoFollow() && !settingboolget("Engine", "DisableDatabaseCompression", false))
             LZ4_compress_fileW(wdbpath.c_str(), wdbpath.c_str());
     }
     else //remove database when nothing is in there
@@ -158,6 +199,7 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
 
     dprintf(QT_TRANSLATE_NOOP("DBG", "%ums\n"), GetTickCount() - ticks);
     json_decref(root); //free root
+    return true;
 }
 
 void DbLoad(DbLoadSaveType loadType, const char* dbfile)
@@ -381,7 +423,15 @@ void DbSetPath(const char* Directory, const char* ModulePath)
     }
 
     // The database file path may be relative (dbbasepath) or a full path
-    if(ModulePath)
+    if(ModulePath && dbpathOverride[0])
+    {
+        // A headless run reads and writes only the file it was given, so a
+        // database left by an earlier session of a same-named module is not
+        // loaded into this one.
+        strcpy_s(dbpath, dbpathOverride);
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Database file: %s\n"), dbpath);
+    }
+    else if(ModulePath)
     {
         ASSERT_TRUE(strlen(ModulePath) > 0);
 

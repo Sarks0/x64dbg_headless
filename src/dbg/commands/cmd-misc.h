@@ -6,6 +6,8 @@ bool cbInstrChd(int argc, char* argv[]);
 bool cbInstrZzz(int argc, char* argv[]);
 
 bool cbDebugHide(int argc, char* argv[]);
+// Clear BeingDebugged, NtGlobalFlag and the heap flags in the debuggee's PEB(s).
+bool DebugHidePeb();
 bool cbDebugLoadLib(int argc, char* argv[]);
 bool cbDebugFreeLib(int argc, char* argv[]);
 bool cbInstrAssemble(int argc, char* argv[]);

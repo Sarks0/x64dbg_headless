@@ -350,6 +350,11 @@ bool cbInstrZzz(int argc, char* argv[])
     return true;
 }
 
+bool DebugHidePeb()
+{
+    return fdProcessInfo && HideDebuggerPebOnly(fdProcessInfo->hProcess);
+}
+
 bool cbDebugHide(int argc, char* argv[])
 {
     if(HideDebuggerPebOnly(fdProcessInfo->hProcess))

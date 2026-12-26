@@ -14,6 +14,8 @@
 #include "thread.h"
 #include "GetPeArch.h"
 #include "database.h"
+#include "filememory.h"
+#include "analyze.h"
 #include "exception.h"
 #include "stringformat.h"
 #include "simplescript.h"
@@ -45,6 +47,8 @@ static bool skipInt3Stepping(int argc, char* argv[])
 
 bool cbDebugRunInternal(int argc, char* argv[], HistoryAction history)
 {
+    if(MemRejectStaticExecution())
+        return false;
     // History handling
     if(history == history_record)
         HistoryRecord();
@@ -174,13 +178,35 @@ bool cbDebugInit(int argc, char* argv[])
     init.entryPointRva = entryPointRva;
     init.isDll = isDll;
 
+    String sampleError;
+    if(!HeadlessBatch::SampleAccountBegin(sampleError, true))
+    {
+        dputs(sampleError.c_str());
+        return false;
+    }
+
     dbgcreatedebugthread(&init);
     return true;
+}
+
+bool cbDebugInitStatic(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    duint base = 0;
+    if(argc > 2 && !valfromstring(argv[2], &base, false))
+        return false;
+    return DbgOpenStaticSession(argv[1], base);
 }
 
 bool cbDebugStop(int argc, char* argv[])
 {
     EXCLUSIVE_ACQUIRE(LockDebugStartStop);
+    if(MemHasStaticProvider())
+    {
+        DbgCloseStaticSession();
+        return true;
+    }
     if(!hDebugLoopThread)
         return false;
 
@@ -253,6 +279,11 @@ bool cbDebugAttach(int argc, char* argv[])
         return false;
 
     EXCLUSIVE_ACQUIRE(LockDebugStartStop);
+
+    // A static image has no debug loop to detach; close it before attaching so
+    // its provider cannot leak into the live session.
+    if(MemHasStaticProvider())
+        DbgCloseStaticSession();
 
     // Detach instead of terminate when attaching to a new process (if setting enabled)
     if(bIsDebugging && settingboolget("Engine", "DetachOnAttach", false))
@@ -355,6 +386,7 @@ bool cbDebugDetach(int argc, char* argv[])
     detachInfo.fdProcessInfo = fdProcessInfo;
     plugincbcall(CB_DETACH, &detachInfo);
     BpEnumAll(dbgdetachDisableAllBreakpoints); // Disable all software breakpoints before detaching.
+    dbgclearpendingpause(true);
     if(!DetachDebuggerEx(fdProcessInfo->dwProcessId))
         dputs(QT_TRANSLATE_NOOP("DBG", "DetachDebuggerEx failed..."));
     else
@@ -416,21 +448,16 @@ bool cbDebugPause(int argc, char* argv[])
         dputs(QT_TRANSLATE_NOOP("DBG", "Program is not running"));
         return false;
     }
-    // If the previous pause request could not break the debuggee and no debug
-    // events happened since, the debuggee is stuck in a wait that the code
-    // below cannot interrupt. Requesting a pause again after a few seconds
-    // falls back to a break-in thread. This is not done right away because the
-    // extra thread can be used by the debuggee to detect the debugger.
-    static ULONGLONG lastPauseRequestTime = 0;
-    static duint lastPauseRequestEventCount = 0;
-    auto now = GetTickCount64();
-    auto eventCount = dbggetdbgeventcount();
-    auto stuck = lastPauseRequestTime != 0
-                 && now - lastPauseRequestTime >= 2000
-                 && eventCount == lastPauseRequestEventCount;
-    lastPauseRequestTime = now;
-    lastPauseRequestEventCount = eventCount;
-    if(stuck && dbgspawnbreakinthread())
+    // If a previous pause request has still not paused the debuggee after a
+    // few seconds, the debuggee is stuck in a wait that a current-IP
+    // breakpoint cannot interrupt. Requesting a pause again falls back to a
+    // break-in thread. This is not done right away because the extra thread
+    // can be used by the debuggee to detect the debugger.
+    uint64_t pauseGeneration = 0;
+    auto pauseAction = dbgbeginpauserequest(pauseGeneration);
+    if(pauseAction == PauseRequestAction::EscalateBreakIn)
+        return dbgspawnbreakinthread();
+    if(pauseAction == PauseRequestAction::AlreadyArmed)
         return true;
     // After attaching, the active thread is whatever thread reported the last
     // attach event (usually an idle worker that never wakes up). Target the
@@ -453,6 +480,7 @@ bool cbDebugPause(int argc, char* argv[])
     {
         if(previousSuspendCount != -1)
             ResumeThread(hPauseThread);
+        dbgclearpendingpause(false);
         dputs(QT_TRANSLATE_NOOP("DBG", "The active thread is suspended, switch to a running thread to pause the process"));
         // TODO: perhaps inject an INT3 in the process as an alternative to failing?
         return false;
@@ -461,6 +489,7 @@ bool cbDebugPause(int argc, char* argv[])
     if(!SetBPX(CIP, UE_BREAKPOINT, cbPauseBreakpoint))
     {
         dprintf(QT_TRANSLATE_NOOP("DBG", "Error setting breakpoint at %p! (SetBPX)\n"), CIP);
+        dbgclearpendingpause(false);
         if(ResumeThread(hPauseThread) == -1)
         {
             dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
@@ -468,12 +497,14 @@ bool cbDebugPause(int argc, char* argv[])
         }
         return false;
     }
+    dbgrecordpausebreakpoint(pauseGeneration, CIP);
     //WORKAROUND: If a program is stuck in NtUserGetMessage (GetMessage was called), this
     //will send a WM_NULL to stop the waiting. This only works if the message is not filtered.
     //OllyDbg also does this in a similar way.
     PostThreadMessageA(dwPauseThreadId, WM_NULL, 0, 0);
     if(ResumeThread(hPauseThread) == -1)
     {
+        dbgclearpendingpause(true);
         dputs(QT_TRANSLATE_NOOP("DBG", "Error resuming thread"));
         return false;
     }
@@ -497,6 +528,8 @@ bool cbDebugContinue(int argc, char* argv[])
 
 bool cbDebugStepInto(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -569,6 +602,8 @@ static bool IsRepeated(const Zydis & zydis)
 
 bool cbDebugStepOver(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -603,6 +638,8 @@ bool cbDebugseStepOver(int argc, char* argv[])
 
 bool cbDebugStepOut(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     duint steprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &steprepeat, false))
         return false;
@@ -622,6 +659,8 @@ bool cbDebugeStepOut(int argc, char* argv[])
 
 bool cbDebugSkip(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     duint skiprepeat = 1;
     if(argc > 1 && !valfromstring(argv[1], &skiprepeat, false))
         return false;
@@ -655,12 +694,16 @@ bool cbInstrInstrUndo(int argc, char* argv[])
 
 bool cbDebugStepUserInto(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     StepIntoUser(cbStep);
     return cbDebugRunInternal(1, argv, history_clear);
 }
 
 bool cbDebugStepSystemInto(int argc, char* argv[])
 {
+    if(MemRejectStaticExecution())
+        return false;
     StepIntoSystem(cbStep);
     return cbDebugRunInternal(1, argv, history_clear);
 }

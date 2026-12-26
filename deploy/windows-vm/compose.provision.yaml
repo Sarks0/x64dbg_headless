@@ -1,0 +1,12 @@
+# First start only, when Windows is downloaded rather than read from
+# /custom.iso: gives the container egress for the download and for Windows
+# setup. Afterwards start without this file.
+#   docker compose -f compose.yaml -f compose.provision.yaml up -d
+services:
+  x64dbg-vm:
+    networks:
+      - analysis
+      - provision
+
+networks:
+  provision: {}
