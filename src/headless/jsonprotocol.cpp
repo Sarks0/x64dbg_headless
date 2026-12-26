@@ -10,7 +10,6 @@
 #include <atomic>
 #include <cctype>
 #include <algorithm>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -344,12 +343,19 @@ namespace JsonProtocol
 
         void waitEntry(ConnectionPtr connection, std::string idJson, uint64_t timeoutMs)
         {
-            waitThread(std::move(connection), std::move(idJson), timeoutMs);
+            struct Done
             {
-                std::lock_guard<std::mutex> lock(gWaitLock);
-                gActiveWaits--;
-            }
-            gWaitCv.notify_all();
+                ~Done()
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(gWaitLock);
+                        gActiveWaits--;
+                    }
+                    gWaitCv.notify_all();
+                }
+            } done;
+            (void)done;
+            waitThread(std::move(connection), std::move(idJson), timeoutMs);
         }
 
         // Debug-event callbacks. They run on the debug loop thread.
@@ -1001,7 +1007,7 @@ namespace JsonProtocol
                     gClosing.store(true);
                     {
                         std::unique_lock<std::mutex> lock(gWaitLock);
-                        gWaitCv.wait_for(lock, std::chrono::seconds(2), []()
+                        gWaitCv.wait(lock, []()
                         {
                             return gActiveWaits == 0;
                         });
