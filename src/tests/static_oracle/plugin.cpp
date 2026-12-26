@@ -6,7 +6,6 @@
 #include "_scriptapi_function.h"
 #include "_scriptapi_module.h"
 #include "bridgemain.h"
-#include "debugger.h"
 
 namespace
 {
@@ -62,7 +61,7 @@ namespace
 
     bool cbStaticCheck(int, char**)
     {
-        if(!_plugin_testassert(fdProcessInfo == nullptr || fdProcessInfo->hProcess == nullptr, "static session created a process"))
+        if(!_plugin_testassert(DbgGetProcessHandle() == nullptr, "static session created a process"))
             return false;
         if(!_plugin_testassert(!DbgCmdExecDirect("sti"), "step into was accepted in static mode"))
             return false;
