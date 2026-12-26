@@ -1152,6 +1152,11 @@ add_executable(headless)
 target_sources(headless PRIVATE ${headless_SOURCES})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${headless_SOURCES})
 
+target_compile_definitions(headless PRIVATE
+	WIN32_LEAN_AND_MEAN
+	NOMINMAX
+)
+
 if(NOT TARGET bridge)
 	message(FATAL_ERROR "Target \"bridge\" referenced by \"headless\" does not exist!")
 endif()
