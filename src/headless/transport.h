@@ -24,7 +24,19 @@ namespace Transport
         bool writeAtomic(const char* data, size_t size)
         {
             std::lock_guard<std::mutex> lock(mWriteMutex);
+            if(mWritesClosed)
+                return false;
             return write(data, size);
+        }
+        // Write one final line and reject every later writer on this connection.
+        bool writeAtomicFinal(const char* data, size_t size)
+        {
+            std::lock_guard<std::mutex> lock(mWriteMutex);
+            if(mWritesClosed)
+                return false;
+            bool ok = write(data, size);
+            mWritesClosed = true;
+            return ok;
         }
         // Wakes a blocked read or write. Safe from any thread, more than once.
         virtual void close() = 0;
@@ -39,6 +51,7 @@ namespace Transport
     protected:
         unsigned mReadTimeoutMs = 0;
         std::mutex mWriteMutex;
+        bool mWritesClosed = false; // guarded by mWriteMutex
     };
 
     // A client that does not read for this long is dropped, so a stuck client

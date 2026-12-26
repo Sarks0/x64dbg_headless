@@ -7,6 +7,7 @@
 #include "servecore.h"
 
 #include <functional>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,8 +32,9 @@ namespace ServeRun
         ~Manager();
 
         // samplePath and workDir are absolute. On failure errorCode is
-        // "busy", "run_failed" or "io_error". onStarted runs before the worker
-        // starts; onFinished runs on the worker thread.
+        // "busy", "run_failed" or "io_error". onStarted runs after the worker
+        // is created (and before its work begins), without holding mLock;
+        // onFinished runs on the worker thread.
         bool start(const Serve::RunRequest & request, const std::wstring & samplePath, const std::wstring & workDir,
                    const std::function<void(const Result &)> & onFinished,
                    const std::function<void(const std::string &, unsigned long)> & onStarted,
@@ -43,7 +45,7 @@ namespace ServeRun
         void shutdown();
 
     private:
-        void worker(void* process, void* job, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished);
+        void worker(void* process, void* job, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished, std::shared_future<void> startedGate);
 
         std::mutex mLock;
         void* mJob = nullptr; // the active run's job, owned by its worker

@@ -1127,7 +1127,11 @@ namespace HeadlessBatch
 
     void SampleAccountEnd()
     {
-        gSampleAccount.reset();
+        // Restore TitanEngine's CreateProcessW import, but keep the token,
+        // profile and environment alive until this process exits: the sample
+        // is still running and may read %USERPROFILE% or HKCU.
+        if(gSampleAccount)
+            gSampleAccount->disarm();
     }
 }
 

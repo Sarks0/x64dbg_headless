@@ -174,7 +174,7 @@ def main() -> int:
     check(bye["ok"], "shutdown", bye)
     client.close()
     check(client.proc.returncode == 0, "headless exit code", client.proc.returncode)
-    check(any(e["event"] == "shutdown" for e in client.all_events), "shutdown event", [e["event"] for e in client.all_events][-5:])
+    check(client.all_events and client.all_events[-1].get("event") == "shutdown", "shutdown event is the last line", [e["event"] for e in client.all_events][-5:])
 
     print(f"{failures} failure(s)" if failures else "json_smoke: all passed")
     return 1 if failures else 0

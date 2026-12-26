@@ -23,5 +23,7 @@ namespace HeadlessBatch
     // keepEnvironment leaves the credential env for later launches (serve);
     // batch runs clear it from their own process after reading it.
     bool SampleAccountBegin(String & error, bool keepEnvironment);
+    // Restore the launch hook after one batch launch. The account stays alive
+    // until the process exits (serve keeps it armed for later init calls).
     void SampleAccountEnd();
 }

@@ -7,6 +7,7 @@
 #include "workdir.h"
 
 #include <ctime>
+#include <future>
 #include <vector>
 
 namespace ServeRun
@@ -132,7 +133,7 @@ namespace ServeRun
                         const std::function<void(const std::string &, unsigned long)> & onStarted,
                         std::string & runId, unsigned long & pid, std::string & errorCode, std::string & error)
     {
-        std::lock_guard<std::mutex> lock(mLock);
+        std::unique_lock<std::mutex> lock(mLock);
         if(mShutdown)
         {
             errorCode = "run_failed";
@@ -269,14 +270,33 @@ namespace ServeRun
         mJob = job;
         mBusy = true;
         mCancelled = false;
-        if(onStarted)
-            onStarted(runId, pid);
-        mThread = std::thread(&Manager::worker, this, (void*)process.hProcess, (void*)job, capMs, result, workDir, runRelative, onFinished);
+        // run_started must be emitted before the worker can report completion,
+        // but without holding mLock across the potentially blocking socket write.
+        std::promise<void> startedSignal;
+        auto startedGate = startedSignal.get_future().share();
+        mThread = std::thread(&Manager::worker, this, (void*)process.hProcess, (void*)job, capMs, result, workDir, runRelative, onFinished, startedGate);
+        const std::string startedRunId = runId;
+        const unsigned long startedPid = pid;
+        const auto startedCallback = onStarted;
+        lock.unlock();
+        try
+        {
+            if(startedCallback)
+                startedCallback(startedRunId, startedPid);
+        }
+        catch(...)
+        {
+            startedSignal.set_value();
+            throw;
+        }
+        startedSignal.set_value();
         return true;
     }
 
-    void Manager::worker(void* processHandle, void* jobHandle, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished)
+    void Manager::worker(void* processHandle, void* jobHandle, unsigned long capMs, Result result, std::wstring workDir, std::wstring runRelative, std::function<void(const Result &)> onFinished, std::shared_future<void> startedGate)
     {
+        if(startedGate.valid())
+            startedGate.wait();
         HANDLE process = (HANDLE)processHandle;
         HANDLE job = (HANDLE)jobHandle;
         if(WaitForSingleObject(process, capMs) == WAIT_TIMEOUT)

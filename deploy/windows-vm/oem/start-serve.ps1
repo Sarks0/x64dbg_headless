@@ -11,8 +11,8 @@ $secrets = "C:\ProgramData\x64dbg-headless"
 $port64 = 7700
 $port86 = 7701
 
-# setup.ps1 opens 7700; older golden disks only have that rule. Add 7701 at
-# startup so an updated script also opens the x86 listener.
+# setup.ps1 opens 7700 and 7701 as two rules; older golden disks may only have
+# 7700. Add the x86 rule at startup so an updated script also opens 7701.
 try {
     if (-not (Get-NetFirewallRule -DisplayName "x64dbg headless serve x86" -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -DisplayName "x64dbg headless serve x86" -Direction Inbound -Protocol TCP -LocalPort $port86 -Action Allow -Profile Any | Out-Null

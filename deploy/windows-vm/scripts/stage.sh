@@ -16,11 +16,13 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 bin=${1:?usage: stage.sh [--power-off-on-exit] [--print-token] /path/to/x64dbg_headless/bin}
-[ -f "$bin/x64/headless.exe" ] || { echo "no x64/headless.exe under $bin" >&2; exit 1; }
+for arch in x64 x32; do
+    [ -f "$bin/$arch/headless.exe" ] || { echo "no $arch/headless.exe under $bin" >&2; exit 1; }
+done
 rm -rf "$here/oem/x64dbg"
 mkdir -p "$here/oem/x64dbg"
 for arch in x64 x32; do
-    [ -d "$bin/$arch" ] && cp -R "$bin/$arch" "$here/oem/x64dbg/$arch"
+    cp -R "$bin/$arch" "$here/oem/x64dbg/$arch"
 done
 rm -rf "$here/oem/x64dbg/x64/tests" "$here/oem/x64dbg/x32/tests"
 rm -f "$here/oem/power-off-on-exit"

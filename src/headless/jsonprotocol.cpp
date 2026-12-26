@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cctype>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <fcntl.h>
@@ -69,6 +71,10 @@ namespace JsonProtocol
         // so a client that has the token is not stuck behind a full cap.
         std::deque<ConnectionPtr> gPendingOrder;
         std::atomic<bool> gServing{ false };
+        std::atomic<bool> gClosing{ false };
+        std::mutex gWaitLock;
+        std::condition_variable gWaitCv;
+        int gActiveWaits = 0;
         ServeRun::Manager gRuns;
         Serve::ReferenceTable gReferences;
 
@@ -92,6 +98,17 @@ namespace JsonProtocol
             std::string line = json;
             line.push_back('\n');
             connection->writeAtomic(line.data(), line.size()); // a failed write closes it
+        }
+
+        // The shutdown event is the last line on its connection: once this
+        // write returns (even if it fails), every later write is dropped.
+        void writeLineFinal(const ConnectionPtr & connection, const std::string & json)
+        {
+            if(!gActive || !connection)
+                return;
+            std::string line = json;
+            line.push_back('\n');
+            connection->writeAtomicFinal(line.data(), line.size());
         }
 
         ConnectionPtr eventConnection()
@@ -311,6 +328,11 @@ namespace JsonProtocol
                     respond(connection, idJson, success(Json::ObjectWriter().str("state", state).done()));
                     return;
                 }
+                if(gClosing.load())
+                {
+                    respond(connection, idJson, failure("timeout", "the server is shutting down", "\"state\":\"running\""));
+                    return;
+                }
                 if(GetTickCount64() >= deadline)
                 {
                     respond(connection, idJson, failure("timeout", "the debuggee is still running", "\"state\":\"running\""));
@@ -318,6 +340,16 @@ namespace JsonProtocol
                 }
                 Sleep(10);
             }
+        }
+
+        void waitEntry(ConnectionPtr connection, std::string idJson, uint64_t timeoutMs)
+        {
+            waitThread(std::move(connection), std::move(idJson), timeoutMs);
+            {
+                std::lock_guard<std::mutex> lock(gWaitLock);
+                gActiveWaits--;
+            }
+            gWaitCv.notify_all();
         }
 
         // Debug-event callbacks. They run on the debug loop thread.
@@ -958,15 +990,24 @@ namespace JsonProtocol
             }
             if(method == "shutdown")
             {
-                // Answer after every earlier request has run, then send the final
-                // event before the session thread closes the connection.
+                // Answer every earlier wait first, then answer shutdown and emit
+                // the final event. The connection's final-write gate guarantees
+                // no late wait/run callback can write after that event.
                 auto done = std::make_shared<std::atomic<bool>>(false);
                 session.shutdownDone = done;
                 auto shutdown = session.requestShutdown;
                 enqueue([connection, request, shutdown, done]()
                 {
+                    gClosing.store(true);
+                    {
+                        std::unique_lock<std::mutex> lock(gWaitLock);
+                        gWaitCv.wait_for(lock, std::chrono::seconds(2), []()
+                        {
+                            return gActiveWaits == 0;
+                        });
+                    }
                     respond(connection, request.idJson, success("{}"));
-                    emit("shutdown", Json::ObjectWriter().str("reason", "exit").done());
+                    writeLineFinal(connection, Json::Event("shutdown", Json::ObjectWriter().str("reason", "exit").done()));
                     {
                         std::lock_guard<std::mutex> lock(gEventLock);
                         if(gEvents == connection)
@@ -989,7 +1030,23 @@ namespace JsonProtocol
                 // Start waiting only after earlier requests (such as "run") ran.
                 enqueue([connection, request, timeoutMs]()
                 {
-                    std::thread(waitThread, connection, request.idJson, timeoutMs).detach();
+                    {
+                        std::lock_guard<std::mutex> lock(gWaitLock);
+                        gActiveWaits++;
+                    }
+                    try
+                    {
+                        std::thread(waitEntry, connection, request.idJson, timeoutMs).detach();
+                    }
+                    catch(...)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(gWaitLock);
+                            gActiveWaits--;
+                        }
+                        gWaitCv.notify_all();
+                        throw;
+                    }
                 });
                 return KeepReading;
             }
@@ -1292,6 +1349,7 @@ namespace JsonProtocol
                 redirectCrtHandle(_fileno(stdin), crtNul, _O_RDONLY | _O_BINARY);
         }
 
+        gClosing.store(false);
         gActive = true;
         return true;
     }
@@ -1345,6 +1403,7 @@ namespace JsonProtocol
     void StartServing(const Enqueue & enqueue, const std::function<void()> & requestShutdown)
     {
         registerDebugEvents();
+        gClosing.store(false);
         gServing = true;
         std::lock_guard<std::mutex> lock(gThreadLock);
         for(auto & listener : gListeners)
@@ -1437,7 +1496,16 @@ namespace JsonProtocol
 
     void Stop(const char* reason)
     {
-        emit("shutdown", Json::ObjectWriter().str("reason", reason ? reason : "").done());
+        gClosing.store(true);
+        auto target = eventConnection();
+        if(target)
+        {
+            writeLineFinal(target, Json::Event("shutdown", Json::ObjectWriter().str("reason", reason ? reason : "").done()));
+        }
+        {
+            std::lock_guard<std::mutex> lock(gEventLock);
+            gEvents = nullptr;
+        }
         gStopped.store(true);
     }
 }
